@@ -6,6 +6,13 @@ This fork diverges from upstream [`MorningK/genshin-quest-voice-over`](https://g
 
 ---
 
+## [0.4.1] - 2026-12-02
+
+### Fixed
+- **Eliminated 48 kHz → 24 kHz audio resampling aliasing** in `scripts/build_human_voice_pack.py`: replaced unfiltered linear interpolation (`np.interp`, which caused metallic/underwater distortion on high-pitched voices) with `miniaudio` anti-aliased resampling and a Blackman-windowed sinc low-pass FIR fallback.
+
+---
+
 ## [0.4.0] - 2026-12-02
 
 ### Added

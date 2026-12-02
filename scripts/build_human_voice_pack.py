@@ -101,9 +101,37 @@ def _http_get_json(url: str, timeout: float = 25.0) -> dict[str, Any]:
     return data
 
 
+def _anti_aliased_resample(samples: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
+    """Resample mono float32 audio with a low-pass FIR filter to avoid metallic/underwater aliasing."""
+    if orig_sr == target_sr or len(samples) <= 1:
+        return samples
+    # Apply a Blackman-windowed sinc low-pass filter before downsampling
+    if target_sr < orig_sr:
+        cutoff = 0.45 * (target_sr / float(orig_sr))
+        taps = 63
+        n = np.arange(taps, dtype=np.float64) - (taps - 1) / 2.0
+        kernel = np.sinc(2.0 * cutoff * n) * np.blackman(taps)
+        kernel /= np.sum(kernel)
+        samples = np.convolve(samples.astype(np.float64), kernel, mode="same").astype(np.float32)
+    new_len = max(1, round(len(samples) * target_sr / orig_sr))
+    old_idx = np.linspace(0.0, len(samples) - 1, num=len(samples), dtype=np.float64)
+    new_idx = np.linspace(0.0, len(samples) - 1, num=new_len, dtype=np.float64)
+    return np.interp(new_idx, old_idx, samples).astype(np.float32)
+
+
 def _decode_wav_mono_24k(raw: bytes) -> np.ndarray:
-    """Decode WAV/audio bytes to float32 mono samples resampled to 24 kHz."""
+    """Decode WAV/audio bytes to float32 mono samples cleanly resampled to 24 kHz."""
     try:
+        import miniaudio  # pyrefly: ignore=missing-import
+
+        decoded = miniaudio.decode(
+            raw,
+            output_format=miniaudio.SampleFormat.SIGNED16,
+            nchannels=1,
+            sample_rate=TARGET_SR,
+        )
+        samples = np.frombuffer(decoded.samples, dtype=np.int16).astype(np.float32) / 32768.0
+    except Exception:
         with wave.open(io.BytesIO(raw), "rb") as wf:
             n_channels = wf.getnchannels()
             sampwidth = wf.getsampwidth()
@@ -125,26 +153,12 @@ def _decode_wav_mono_24k(raw: bytes) -> np.ndarray:
         elif sampwidth == 4:
             samples = np.frombuffer(frames, dtype=np.int32).astype(np.float32) / 2147483648.0
         else:
-            raise ValueError(f"Unsupported WAV sample width: {sampwidth}")
+            raise ValueError(f"Unsupported WAV sample width: {sampwidth}") from None
 
         if n_channels > 1:
             samples = samples.reshape(-1, n_channels).mean(axis=1)
 
-        if sr != TARGET_SR and len(samples) > 1:
-            new_len = max(1, round(len(samples) * TARGET_SR / sr))
-            old_idx = np.linspace(0.0, len(samples) - 1, num=len(samples), dtype=np.float64)
-            new_idx = np.linspace(0.0, len(samples) - 1, num=new_len, dtype=np.float64)
-            samples = np.interp(new_idx, old_idx, samples).astype(np.float32)
-    except wave.Error:
-        import miniaudio  # pyrefly: ignore=missing-import
-
-        decoded = miniaudio.decode(
-            raw,
-            output_format=miniaudio.SampleFormat.SIGNED16,
-            nchannels=1,
-            sample_rate=TARGET_SR,
-        )
-        samples = np.frombuffer(decoded.samples, dtype=np.int16).astype(np.float32) / 32768.0
+        samples = _anti_aliased_resample(samples, sr, TARGET_SR)
 
     # Trim leading/trailing near-silence so stitched utterances flow naturally
     abs_s = np.abs(samples)
