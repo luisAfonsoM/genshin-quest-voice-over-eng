@@ -10,6 +10,34 @@ Provides real-time dialogue text read-aloud for quests in *Genshin Impact* that 
 
 The tool captures in-game dialogue subtitles via screen capture, extracts text with OCR, then synthesizes speech with TTS and plays it — all without modifying the game client.
 
+> **Fork Enhancements (`v0.4.0`):** See [CHANGELOG.md](CHANGELOG.md) and the [Voice-Over Expansion Docs](docs/voiceover-expansion/README.md) for everything added on top of upstream `v0.3.0`.
+
+## Local Neural AI Voices & Smart Casting (`v0.4.0`)
+
+In addition to online **Edge TTS**, `v0.4.0` adds two zero-cost local neural TTS engines and smart NPC voice casting:
+
+| TTS Backend | Hardware | Setup | Best For |
+|-------------|----------|-------|----------|
+| **`kokoro`** (Kokoro-82M) | CPU (any PC) | `uv sync --extra tts-kokoro` + click **Download Kokoro** in GUI | 100% offline, fast, great for sharing with friends on any PC |
+| **`chatterbox`** (Chatterbox-Turbo) | NVIDIA GPU (~3 GB VRAM) | Isolated Python 3.11 sidecar in `~/.genshin-quest-voice-over/chatterbox-venv` | Most natural & expressive human voice acting |
+| **`edge`** (Edge TTS) | Online (any PC) | `uv sync --extra tts-online` | Zero local setup |
+
+### Open-License Real-Human NPC Voice Pack (Chatterbox)
+Populate `~/.genshin-quest-voice-over/voices/chatterbox/` with 19 studio-recorded human voices streamed from open-license Hugging Face datasets (**Meta Expresso** CC-BY-NC 4.0 + **LibriTTS-R** CC-BY 4.0):
+
+```bash
+uv run python scripts/build_human_voice_pack.py --archive-synthetic
+```
+
+### Optional Private Character Voices (e.g., Paimon)
+To give specific named characters (such as **Paimon** in unvoiced World Quests) their own voice without committing copyrighted audio to GitHub:
+1. Obtain a clean **6–12 second English `.wav`** clip locally (for example, from community datasets like [`simon3000/genshin-voice`](https://huggingface.co/datasets/simon3000/genshin-voice) on Hugging Face).
+2. Save it outside the repo at `~/.genshin-quest-voice-over/voices/chatterbox/characters/<name>.wav` (e.g., `paimon.wav`).
+3. Restart the app — `SpeakerVoiceRouter` automatically matches that character to `char/<name>` and excludes `char/*` clips from the generic NPC pool. (`voices/`, `*.wav`, `*.ogg`, and `*.mp3` are gitignored so audio files never touch GitHub.)
+
+### Optional AI Visual Casting (Gemini Vision)
+Copy [`.env.example`](.env.example) to `.env` and add a `GEMINI_API_KEY` from Google AI Studio to automatically classify newly met NPCs (`child` / `young` / `adult` / `elder` + vocal archetype) once from the game frame and cache them in `~/.genshin-quest-voice-over/character-profiles.json`. Without a key (or with **AI Visual Casting** toggled off), the app falls back to 100% offline character rosters, honorifics, and `gender-guesser`.
+
 ## Feature Flow
 
 ```

@@ -28,6 +28,7 @@ from genshin_voice_over.recognition.dialogue_gate import (
     ViewportBasis,
     build_box_visuals,
     classify_boxes,
+    join_ocr_segments,
     split_dialogue_parts,
 )
 from genshin_voice_over.recognition.preprocess import (
@@ -64,6 +65,9 @@ class RapidOCREngine(TextRecognizer):
     # 送入 OCR 的图像最大边长上限。过大的输入（如全屏帧）会显著拉高推理耗时与
     # CPU/GPU 资源占用，进而与游戏抢占性能；对字幕场景，限制边长后不影响识别准确率。
     _MAX_INPUT_SIZE = DEFAULT_MAX_INPUT_SIZE
+    # Higher cap for English dialogue bands (especially on 4K monitors): +25% glyph/space
+    # sharpness for ~4 ms extra latency, preventing merged words like "withme" or "ifit's".
+    _EN_BAND_MAX_INPUT_SIZE = 1600
 
     # 对白带裁剪模式下 det 模型的短边下限。默认 limit_type=min 且阈值为 736，
     # 会把裁剪后的宽扁带状图暴力放大约 3 倍——推理量反超全帧、拉伸伪影损伤识别。
@@ -99,13 +103,27 @@ class RapidOCREngine(TextRecognizer):
                 "is not trimmed from the function bundle."
             ) from exc
 
+        mapped_lang = self._map_language(config.language)
         params: dict[str, Any] = {
             "Global.text_score": config.confidence_threshold,
-            "Rec.lang_type": self._map_language(config.language),
+            "Rec.lang_type": mapped_lang,
             # 游戏字幕恒为横排，默认关闭方向分类器（cls），省去每帧的整次模型推理；
             # 开启 enable_text_direction 时恢复方向检测
             "Global.use_cls": config.enable_text_direction,
         }
+        # RapidOCR's default PP-OCRv6 recognizer only ships a multilingual CJK+Latin
+        # model ("multi_PP-OCRv6_rec_small"), which ignores Rec.lang_type="en" and can
+        # drop English word spaces or emit CJK/Greek symbols. For English, explicitly
+        # select the dedicated English PP-OCRv5 recognizer (en_PP-OCRv5_rec_mobile).
+        if mapped_lang == "en":
+            try:
+                from rapidocr import LangRec, ModelType, OCRVersion
+
+                params["Rec.lang_type"] = LangRec.EN
+                params["Rec.ocr_version"] = OCRVersion.PPOCRV5
+                params["Rec.model_type"] = ModelType.MOBILE
+            except ImportError:
+                pass
         if config.model_dir is not None:
             # 自定义模型根目录：同时作用于检测/分类/识别三套模型
             params["Global.model_root_dir"] = config.model_dir
@@ -162,13 +180,18 @@ class RapidOCREngine(TextRecognizer):
         # 先按需裁剪底部对白带再缩小最长边：裁剪发生在原始分辨率上，
         # 字幕带区完整保留。裁剪可减少约 60–70% 推理像素量、显著降低 CPU 占用。
         ocr_input = crop_dialogue_band(image) if band_was_cropped else image
-        # 再等比缩小最长边至 _MAX_INPUT_SIZE 以内，进一步降低推理计算量与资源占用；
+        max_input_size = (
+            self._EN_BAND_MAX_INPUT_SIZE
+            if band_input and self._map_language(self._config.language) == "en"
+            else self._MAX_INPUT_SIZE
+        )
+        # 再等比缩小最长边至 max_input_size 以内，进一步降低推理计算量与资源占用；
         # 字节输入原样传给 preprocess_frame。
-        processed = downscale_to_max_side(ocr_input, self._MAX_INPUT_SIZE)
+        processed = downscale_to_max_side(ocr_input, max_input_size)
         # 送入 OCR 前做灰度/对比度增强与轻度放大，提升小字号字幕召回率；
-        # 传入 max_output_size 约束增强后尺寸，不超过 _MAX_INPUT_SIZE，避免放大回原尺寸。
+        # 传入 max_output_size 约束增强后尺寸，不超过 max_input_size，避免放大回原尺寸。
         # 缺 OpenCV 时 preprocess_frame 返回 (image, False)，不生成 roi_text
-        enhanced, applied = preprocess_frame(processed, self._config.capture_region, self._MAX_INPUT_SIZE)
+        enhanced, applied = preprocess_frame(processed, self._config.capture_region, max_input_size)
         try:
             result = self._engine(enhanced)
         except Exception as exc:
@@ -211,7 +234,7 @@ class RapidOCREngine(TextRecognizer):
         # 而下游 filter_ui_noise 对整串做一次匹配无法命中，标签仍会被朗读。
         ordered_boxes = sort_boxes_reading_order(boxes)
         avg_confidence = sum(confidences) / len(confidences) if confidences else 0.0
-        full_text = "".join(b.text for b in ordered_boxes if filter_ui_noise(b.text) is not None)
+        full_text = join_ocr_segments([b.text for b in ordered_boxes if filter_ui_noise(b.text) is not None])
 
         # 聚焦底部对白带并把说话人与对白分开：仅对白进入 roi_text 供朗读，
         # 说话人名字与头衔旁路输出，避免它们被当成对白读出来。

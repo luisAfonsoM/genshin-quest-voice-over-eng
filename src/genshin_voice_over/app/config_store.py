@@ -57,7 +57,7 @@ def load_config_file() -> dict[str, Any] | None:
     """
     path = get_config_path()
     try:
-        raw = path.read_text(encoding="utf-8")
+        raw = path.read_text(encoding="utf-8-sig")
     except FileNotFoundError:
         logger.debug("Config file not found, using defaults: %s", path)
         return None

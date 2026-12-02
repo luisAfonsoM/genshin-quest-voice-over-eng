@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import itertools
 import logging
 import os
 import queue
@@ -111,6 +112,14 @@ class AudioPlayer(ABC):
         默认返回 False，子类（如基于 miniaudio 的流式播放器）可覆写为 True。
         """
         return False
+
+    def interrupt(self) -> None:
+        """Request immediate cancellation of any active playback.
+
+        Safe to call from another thread; subclasses with active audio output
+        should stop playback promptly so the next dialogue line can start.
+        """
+        return None
 
     @abstractmethod
     def release(self) -> None:
@@ -217,8 +226,15 @@ class WinsoundPlayer(AudioPlayer):
         finally:
             temp_path.unlink(missing_ok=True)
 
+    def interrupt(self) -> None:
+        """Purge any currently playing winsound audio."""
+        if self._winsound is not None:
+            with contextlib.suppress(Exception):
+                self._winsound.PlaySound(None, self._winsound.SND_PURGE)
+
     def release(self) -> None:
         """释放播放器占用的资源。"""
+        self.interrupt()
         self._winsound = None
         self._initialized = False
         logger.info("Winsound player released.")
@@ -272,6 +288,17 @@ class MiniAudioPlayer(AudioPlayer):
         self._miniaudio: Any = None
         self._device: Any = None
         self._initialized = False
+        self._cancel_lock = threading.Lock()
+        self._active_cancel: threading.Event | None = None
+
+    def interrupt(self) -> None:
+        """Signal the active streaming playback to stop immediately."""
+        with self._cancel_lock:
+            if self._active_cancel is not None:
+                self._active_cancel.set()
+        if self._device is not None:
+            with contextlib.suppress(Exception):
+                self._device.stop()
 
     def initialize(self) -> bool:
         """初始化 miniaudio 输出设备。
@@ -339,6 +366,9 @@ class MiniAudioPlayer(AudioPlayer):
         sample_bytes = self._SAMPLE_BYTES
         framesize = nchannels * sample_bytes
         done = threading.Event()
+        cancel = threading.Event()
+        with self._cancel_lock:
+            self._active_cancel = cancel
 
         # 已解码的 PCM 缓冲队列：解码工作线程写入，设备回调线程消费。
         # 队列作为缓冲层吸收网络传输与 MP3 解码的抖动，保证设备回调始终有数据可播，
@@ -354,13 +384,13 @@ class MiniAudioPlayer(AudioPlayer):
             解码器，保持解码状态，从而避免丢帧。
             """
 
-            def __init__(self) -> None:
+            def __init__(self, chunk_iter: Iterator[TTSResult]) -> None:
                 self._buffer = b""
                 self._done = False
-                self._iter = iter(chunks)
+                self._iter = chunk_iter
 
             def _refill(self) -> None:
-                while not self._buffer and not self._done:
+                while not self._buffer and not self._done and not cancel.is_set():
                     try:
                         chunk = next(self._iter)
                     except StopIteration:
@@ -371,8 +401,10 @@ class MiniAudioPlayer(AudioPlayer):
 
             def read(self, num_bytes: int) -> bytes | memoryview:
                 """返回最多 ``num_bytes`` 字节，字节不足时从 chunk 迭代器补充。"""
+                if cancel.is_set():
+                    return b""
                 self._refill()
-                if not self._buffer:
+                if not self._buffer or cancel.is_set():
                     return b""
                 segment = self._buffer[:num_bytes]
                 self._buffer = self._buffer[num_bytes:]
@@ -382,136 +414,206 @@ class MiniAudioPlayer(AudioPlayer):
                 """流式源不可 seek，返回 False。"""
                 return False
 
+        def _put_pcm(item: bytes | None) -> bool:
+            while not cancel.is_set():
+                try:
+                    pcm_queue.put(item, timeout=0.05)
+                    return True
+                except queue.Full:
+                    continue
+            return False
+
+        # Sub-slice decoded PCM from per-chunk WAV/non-MP3 streams into ~100ms blocks
+        # so interrupt() stays responsive mid-sentence and queue memory stays bounded.
+        pcm_slice_bytes = max(framesize, (sample_rate // 10) * framesize)
+
         def _decode_worker() -> None:
-            """后台解码线程：以流式解码器保持状态地解码 chunk 流，PCM 整块入队。"""
+            """后台解码线程：支持连续 MP3 流与分片 WAV/容器流，PCM 入队。"""
             try:
-                source = _ChunkStreamSource()
-                # 用同一个流式解码器处理所有 chunk，保持解码器内部状态，
-                # 避免逐块 miniaudio.decode 在块边界丢失帧导致音频变短。
-                decoder = miniaudio.stream_any(
-                    source,
-                    source_format=miniaudio.FileFormat.MP3,
-                    output_format=miniaudio.SampleFormat.SIGNED16,
-                    nchannels=nchannels,
-                    sample_rate=sample_rate,
-                )
-                for pcm_arr in decoder:
-                    pcm = pcm_arr.tobytes()
-                    if not pcm:
-                        continue
-                    pcm_queue.put(pcm)
+                chunk_iter = iter(chunks)
+                first_chunk: TTSResult | None = None
+                for candidate in chunk_iter:
+                    if cancel.is_set():
+                        return
+                    if candidate.audio_data:
+                        first_chunk = candidate
+                        break
+                if first_chunk is None or cancel.is_set():
+                    return
+
+                stream_format = (first_chunk.format or "mp3").lower()
+                chained = itertools.chain([first_chunk], chunk_iter)
+
+                if stream_format == "mp3":
+                    source = _ChunkStreamSource(chained)
+                    # 用同一个流式解码器处理所有 MP3 chunk，保持解码器内部状态，
+                    # 避免逐块 miniaudio.decode 在块边界丢失帧导致音频变短。
+                    decoder = miniaudio.stream_any(
+                        source,
+                        source_format=miniaudio.FileFormat.MP3,
+                        output_format=miniaudio.SampleFormat.SIGNED16,
+                        nchannels=nchannels,
+                        sample_rate=sample_rate,
+                    )
+                    for pcm_arr in decoder:
+                        if cancel.is_set():
+                            break
+                        pcm = pcm_arr.tobytes()
+                        if not pcm:
+                            continue
+                        if not _put_pcm(pcm):
+                            break
+                else:
+                    # Per-chunk self-contained audio (e.g. WAV sentences from Kokoro / VITS):
+                    # decode each chunk cleanly to SIGNED16 stereo PCM at device sample_rate.
+                    for chunk in chained:
+                        if cancel.is_set():
+                            break
+                        if not chunk.audio_data:
+                            continue
+                        decoded = miniaudio.decode(
+                            chunk.audio_data,
+                            output_format=miniaudio.SampleFormat.SIGNED16,
+                            nchannels=nchannels,
+                            sample_rate=sample_rate,
+                        )
+                        pcm = decoded.samples.tobytes()
+                        for offset in range(0, len(pcm), pcm_slice_bytes):
+                            if cancel.is_set():
+                                break
+                            if not _put_pcm(pcm[offset : offset + pcm_slice_bytes]):
+                                break
             except BaseException as exc:  # noqa: BLE001 - 跨线程传递异常
-                decode_error.append(exc)
+                if not cancel.is_set():
+                    decode_error.append(exc)
             finally:
-                pcm_queue.put(None)  # 哨兵：标记解码结束
+                with contextlib.suppress(queue.Full):
+                    pcm_queue.put_nowait(None)  # 哨兵：标记解码结束
 
         worker = threading.Thread(target=_decode_worker, daemon=True)
         worker.start()
 
+        def _clear_active_cancel() -> None:
+            with self._cancel_lock:
+                if self._active_cancel is cancel:
+                    self._active_cancel = None
+
         # 预取首个 PCM 块，让解码线程先跑起来、缓冲队列尽快填满，
         # 设备一启动就有数据可播，降低首帧延迟与初期停顿。
-        # 若取到结束哨兵（空流或首个 chunk 解码失败），则无需播放直接返回。
-        first = pcm_queue.get()
-        pcm_queue.task_done()
-        if first is None:
-            worker.join(timeout=5.0)
+        # 等待过程按短超时轮询 cancel，确保外部 interrupt() 能立即退出。
+        first: bytes | None = None
+        while not cancel.is_set():
+            try:
+                first = pcm_queue.get(timeout=0.05)
+                pcm_queue.task_done()
+                break
+            except queue.Empty:
+                if not worker.is_alive():
+                    break
+        if cancel.is_set() or first is None:
+            worker.join(timeout=1.0 if cancel.is_set() else 5.0)
+            _clear_active_cancel()
+            if not cancel.is_set() and decode_error:
+                logger.warning("Decode worker ended with error before playback: %s", decode_error[0])
+                raise RuntimeError(f"Decode worker ended with error: {decode_error[0]}") from decode_error[0]
             return
 
+        # Hardware output buffer drain silence (~160 ms) yielded after the last PCM frame
+        # so WASAPI/CoreAudio finishes physically playing the final syllable ("-ng", "-s")
+        # before device.stop()/close() tears down the audio buffer.
+        drain_bytes = int(sample_rate * 0.16) * framesize
+
         def _feed(initial: bytes) -> Generator[bytes, int, None]:
-            """设备回调生成器：从缓冲队列累积整块已解码 PCM，按请求帧数切片播放。
-
-            回调线程对实时性要求较高，此处优先**非阻塞**消费缓冲队列：
-            - 队列有数据 → 持续累积到满足请求帧数后一次性返回，保持播放连续；
-            - 队列空但仍在解码 → 先短时阻塞等待解码线程补充，尽量复用真实音频避免爆音；
-              等待超时仍未补充才输出少量静音桥接，避免回调无数据可返导致设备欠载；
-            - 队列空且解码已结束 → 返回剩余数据后收尾。
-
-            Args:
-                initial: 预取的首个已解码 PCM 块，作为初始缓冲，避免句首被丢弃。
-            """
+            """设备回调生成器：从缓冲队列累积整块已解码 PCM，按请求帧数切片播放。"""
             frames_required = yield b""  # 素数化占位
             need = max(frames_required, 1) * framesize
             pending = initial
-            while True:
+            while not cancel.is_set():
                 # 连续非阻塞取队列累积，直到 pending 满足请求帧数，或队列暂时无数据。
-                while len(pending) < need:
+                while len(pending) < need and not cancel.is_set():
                     try:
                         pcm = pcm_queue.get_nowait()
                         pcm_queue.task_done()
                     except queue.Empty:
                         break
                     if pcm is None:
-                        # 解码已结束：返回剩余数据后收尾
-                        if pending:
+                        if pending and not cancel.is_set():
                             frames_required = yield pending
+                        # Feed short silence to flush the hardware output buffer cleanly
+                        remaining_drain = drain_bytes
+                        while remaining_drain > 0 and not cancel.is_set():
+                            step = max(frames_required, 1) * framesize
+                            chunk_len = min(remaining_drain, step)
+                            frames_required = yield b"\x00" * chunk_len
+                            remaining_drain -= chunk_len
                         done.set()
                         return
                     pending += pcm
+                if cancel.is_set():
+                    break
                 if len(pending) >= need:
-                    # 累积足够后按请求帧数一次性切片返回，保证对齐
                     segment = pending[:need]
                     pending = pending[need:]
                     frames_required = yield segment
                     need = max(frames_required, 1) * framesize
                     continue
-                # 队列空且未结束：先短时阻塞等待解码线程补充真实音频，
-                # 减少全零静音块的插入，避免静音交界处产生爆音。
                 try:
                     pcm = pcm_queue.get(timeout=self._BUFFER_WAIT_TIMEOUT)
                     pcm_queue.task_done()
                 except queue.Empty:
-                    # 阻塞等待超时仍未补充，输出静音桥接等待下次补充。
-                    # 静音长度与设备请求帧数精确对齐，避免回调欠载。
+                    if cancel.is_set():
+                        break
                     frames_required = yield b"\x00" * need
                     need = max(frames_required, 1) * framesize
                     continue
                 if pcm is None:
-                    # 解码已结束：播完剩余数据后收尾，避免结尾静音吞掉末尾音频。
-                    if pending:
+                    if pending and not cancel.is_set():
                         frames_required = yield pending
+                    remaining_drain = drain_bytes
+                    while remaining_drain > 0 and not cancel.is_set():
+                        step = max(frames_required, 1) * framesize
+                        chunk_len = min(remaining_drain, step)
+                        frames_required = yield b"\x00" * chunk_len
+                        remaining_drain -= chunk_len
                     done.set()
                     return
                 if len(pcm) == 0:
                     continue
-                # 等待到真实数据：回到累积循环继续补充
                 pending += pcm
+            done.set()
 
         generator = _feed(first)
         playback_failed = False  # 标记播放阶段是否已抛出异常，供 finally 决定是否传播解码错误
         try:
             next(generator)  # 素数化生成器，满足 PlaybackDevice.start 的契约
-            device.start(generator)
-            # 阻塞等待设备回调消费完整个流；设备异常停止时按轮询超时退出，避免主循环挂死。
-            while not done.wait(timeout=self._DONE_POLL_SECONDS):
-                # 设备不再调用回调（异常/释放）且解码线程已退出、队列已消费完时提前结束
-                if not worker.is_alive() and pcm_queue.empty():
-                    break
+            if not cancel.is_set():
+                device.start(generator)
+                # Wait until _feed() has finished yielding both the final PCM and drain silence;
+                # never break early just because worker finished decoding while audio is still playing!
+                while not done.wait(timeout=0.05):
+                    if cancel.is_set():
+                        break
         except Exception as exc:  # noqa: BLE001 - 播放失败不吞掉异常，交由调用方降级
-            logger.warning("Failed to stream playback: %s", exc)
-            # 标记播放异常，避免 finally 中传播解码错误时替换此异常
-            playback_failed = True
-            # 统一包装为 RuntimeError，保证 pipeline 的降级分支能捕获并转入一次性播放
-            raise RuntimeError(f"Failed to stream playback: {exc}") from exc
+            if not cancel.is_set():
+                logger.warning("Failed to stream playback: %s", exc)
+                playback_failed = True
+                raise RuntimeError(f"Failed to stream playback: {exc}") from exc
         finally:
             with contextlib.suppress(Exception):  # 停止设备失败可忽略
                 device.stop()
             with contextlib.suppress(Exception):  # 关闭生成器异常可忽略，不替换原始异常
                 generator.close()
-            # 排空有界队列，解除解码线程在 put 上的阻塞，确保 worker 可退出、避免线程泄漏。
-            # 用有限超时持续轮询：get_nowait 可能在 worker 进入下一次 put 前的空窗期遇到
-            # queue.Empty 而提前退出，导致 worker 重新填满队列后再次阻塞，故需反复排空直到
-            # worker 退出或到达清理截止时间。
-            deadline = time.monotonic() + self._CLEANUP_TIMEOUT_SECONDS
+            cleanup_timeout = 1.0 if cancel.is_set() else self._CLEANUP_TIMEOUT_SECONDS
+            deadline = time.monotonic() + cleanup_timeout
             while worker.is_alive() and time.monotonic() < deadline:
                 try:
-                    pcm_queue.get(timeout=0.1)
+                    pcm_queue.get(timeout=0.05)
                     pcm_queue.task_done()
                 except queue.Empty:
                     continue
-            worker.join(timeout=self._CLEANUP_TIMEOUT_SECONDS)
-            # 仅当未发生播放异常时才传播解码线程错误，避免替换 except 中已抛出的异常；
-            # 播放正常但解码失败时，包装后重新抛出，使 pipeline 能进入一次性降级分支。
-            if decode_error and not playback_failed:
+            worker.join(timeout=cleanup_timeout)
+            _clear_active_cancel()
+            if decode_error and not playback_failed and not cancel.is_set():
                 logger.warning("Decode worker ended with error: %s", decode_error[0])
                 raise RuntimeError(f"Decode worker ended with error: {decode_error[0]}") from decode_error[0]
 

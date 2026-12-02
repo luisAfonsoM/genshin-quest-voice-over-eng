@@ -75,7 +75,7 @@ class AppRunner:
         # 建线程前先创建应用实例，杜绝 stop() 时应用引用尚未就绪的竞态
         app = VoiceOverApp(config)
         self._app = app
-        self._set_state(RunnerState.RUNNING, "正在初始化引擎…")
+        self._set_state(RunnerState.RUNNING, "Initializing engines...")
         self._thread = threading.Thread(target=self._run, args=(app,), name="voice-over-worker", daemon=True)
         self._thread.start()
         logger.info("Worker thread started.")
@@ -85,7 +85,7 @@ class AppRunner:
         """请求停止管道；仅在 RUNNING 状态有效。"""
         if self._state is not RunnerState.RUNNING or self._app is None:
             return
-        self._set_state(RunnerState.STOPPING, "正在停止…")
+        self._set_state(RunnerState.STOPPING, "Stopping...")
         self._app.stop()
         logger.info("Stop requested by GUI.")
 
@@ -108,12 +108,12 @@ class AppRunner:
             exit_code = app.start()
         except Exception as exc:  # noqa: BLE001 - 线程内兜底，异常同样转入失败状态
             logger.exception("Worker thread crashed.")
-            self._notify(RunnerState.FAILED, f"运行异常：{exc}")
+            self._notify(RunnerState.FAILED, f"Runtime error: {exc}")
             return
         if exit_code == 0:
-            self._notify(RunnerState.IDLE, "已停止")
+            self._notify(RunnerState.IDLE, "Stopped")
         else:
-            self._notify(RunnerState.FAILED, "初始化失败，详见日志")
+            self._notify(RunnerState.FAILED, "Initialization failed (see logs)")
 
     def _notify(self, state: RunnerState, detail: str) -> None:
         """在工作线程中发起状态通知，经 after(0) 封送至主线程执行。

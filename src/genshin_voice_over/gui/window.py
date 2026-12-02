@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from dataclasses import dataclass
 from tkinter import filedialog, messagebox
 from typing import TYPE_CHECKING, Any
@@ -16,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 import customtkinter as ctk
 
 from genshin_voice_over.app.config import (
+    DEFAULT_DEBOUNCE_MS,
     DEFAULT_FPS,
     DEFAULT_FRAME_SIMILARITY_STEP,
     DEFAULT_LANGUAGE,
@@ -30,6 +32,7 @@ from genshin_voice_over.app.region_selector import select_region_on_root, select
 from genshin_voice_over.common import MonitorTarget, Region, SelectedRegion
 from genshin_voice_over.gui.log_handler import TextLogHandler
 from genshin_voice_over.gui.runner import AppRunner, RunnerState
+from genshin_voice_over.gui.voice_profiles_dialog import VoiceProfilesDialog
 from genshin_voice_over.recognition import DEFAULT_MAX_INFERENCE_THREADS
 
 if TYPE_CHECKING:
@@ -55,7 +58,46 @@ _BUTTON_GAP = 12  # 控制区按钮水平间距
 _LOG_POLL_MS = 100
 
 # 显示器下拉框首项：未指定显示器（各捕获后端按自身语义回落主屏）
-_PRIMARY_MONITOR_LABEL = "主显示器"
+_PRIMARY_MONITOR_LABEL = "Primary Monitor"
+
+# Preset Edge TTS voices for quick selection in the GUI dropdown (still accepts any custom voice name)
+_VOICE_PRESETS: list[str] = [
+    "en-US-JennyNeural",
+    "en-US-AriaNeural",
+    "en-US-AvaNeural",
+    "en-US-EmmaNeural",
+    "en-US-GuyNeural",
+    "en-US-AndrewNeural",
+    "en-US-BrianNeural",
+    "en-GB-SoniaNeural",
+    "en-GB-RyanNeural",
+    "zh-CN-XiaoxiaoNeural",
+    "zh-CN-YunxiNeural",
+    "ja-JP-NanamiNeural",
+    "ko-KR-SunHiNeural",
+]
+
+_KOKORO_VOICE_PRESETS: list[str] = [
+    "af_heart",
+    "af_bella",
+    "af_aoede",
+    "af_kore",
+    "af_nicole",
+    "af_nova",
+    "af_sarah",
+    "af_sky",
+    "bf_emma",
+    "bf_isabella",
+    "am_adam",
+    "am_michael",
+    "am_fenrir",
+    "am_liam",
+    "bm_george",
+    "bm_daniel",
+    "bm_lewis",
+]
+
+_LANGUAGE_PRESETS: list[str] = ["en", "ch", "ch_en", "japan", "korean"]
 
 # 动态状态色（运行状态元素色圆点，需随状态切换，无法由静态主题文件表达）
 _STATUS_COLORS: dict[RunnerState, str] = {
@@ -81,10 +123,10 @@ class _StateView:
 
 # 运行状态 → 状态点元素色与状态栏文案的映射
 _STATE_VIEWS: dict[RunnerState, _StateView] = {
-    RunnerState.IDLE: _StateView(dot=_STATUS_COLORS[RunnerState.IDLE], text="空闲"),
-    RunnerState.RUNNING: _StateView(dot=_STATUS_COLORS[RunnerState.RUNNING], text="运行中"),
-    RunnerState.STOPPING: _StateView(dot=_STATUS_COLORS[RunnerState.STOPPING], text="停止中…"),
-    RunnerState.FAILED: _StateView(dot=_STATUS_COLORS[RunnerState.FAILED], text="启动失败"),
+    RunnerState.IDLE: _StateView(dot=_STATUS_COLORS[RunnerState.IDLE], text="Idle"),
+    RunnerState.RUNNING: _StateView(dot=_STATUS_COLORS[RunnerState.RUNNING], text="Running"),
+    RunnerState.STOPPING: _StateView(dot=_STATUS_COLORS[RunnerState.STOPPING], text="Stopping..."),
+    RunnerState.FAILED: _StateView(dot=_STATUS_COLORS[RunnerState.FAILED], text="Failed"),
 }
 
 
@@ -97,8 +139,8 @@ def _monitor_label(target: MonitorTarget) -> str:
     Returns:
         下拉框展示文案。
     """
-    name = target.device_name.rsplit("\\", 1)[-1] if target.device_name else "未知"
-    size = f"{target.physical.width}x{target.physical.height}" if target.physical else "未知"
+    name = target.device_name.rsplit("\\", 1)[-1] if target.device_name else "Unknown"
+    size = f"{target.physical.width}x{target.physical.height}" if target.physical else "Unknown"
     return f"{target.index} · {name} · {size}"
 
 
@@ -251,39 +293,43 @@ class MainWindow:
 
     def _build_engine_group(self) -> None:
         """构建「引擎」分组：三个后端下拉框 + GPU 开关 + OCR 线程数。"""
-        panel = self._make_panel("引擎")
+        panel = self._make_panel("Engine")
         panel.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, _ROW_GAP))
         body = ctk.CTkFrame(panel, fg_color="transparent", corner_radius=0)
         body.pack(fill="x", padx=14, pady=(4, 14))
         for col in range(6):
             body.grid_columnconfigure(col, pad=_FIELD_GAP)
 
-        ctk.CTkLabel(body, text="捕获后端", font=self._font_main).grid(row=0, column=0, sticky="e", padx=(0, 8))
+        ctk.CTkLabel(body, text="Capture Backend", font=self._font_main).grid(row=0, column=0, sticky="e", padx=(0, 8))
         self._capture_var = ctk.StringVar(value="dxcam")
         capture = ctk.CTkOptionMenu(body, values=["dxcam", "mss"], variable=self._capture_var, width=110)
         capture.grid(row=0, column=1, sticky="w")
         self._config_widgets.append(capture)
 
-        ctk.CTkLabel(body, text="OCR 后端", font=self._font_main).grid(row=0, column=2, sticky="e", padx=(0, 8))
+        ctk.CTkLabel(body, text="OCR Backend", font=self._font_main).grid(row=0, column=2, sticky="e", padx=(0, 8))
         self._ocr_var = ctk.StringVar(value="rapid")
         ocr = ctk.CTkOptionMenu(body, values=["paddle", "rapid"], variable=self._ocr_var, width=110)
         ocr.grid(row=0, column=3, sticky="w")
         self._config_widgets.append(ocr)
 
-        ctk.CTkLabel(body, text="TTS 后端", font=self._font_main).grid(row=0, column=4, sticky="e", padx=(0, 8))
+        ctk.CTkLabel(body, text="TTS Backend", font=self._font_main).grid(row=0, column=4, sticky="e", padx=(0, 8))
         self._tts_var = ctk.StringVar(value="edge")
         tts = ctk.CTkOptionMenu(
-            body, values=["edge", "vits"], variable=self._tts_var, width=110, command=self._on_tts_backend_change
+            body,
+            values=["edge", "kokoro", "chatterbox", "vits"],
+            variable=self._tts_var,
+            width=116,
+            command=self._on_tts_backend_change,
         )
         tts.grid(row=0, column=5, sticky="w")
         self._config_widgets.append(tts)
 
         self._gpu_var = ctk.BooleanVar(value=False)
-        gpu = ctk.CTkSwitch(body, text="GPU 加速", variable=self._gpu_var, font=self._font_main)
+        gpu = ctk.CTkSwitch(body, text="GPU Acceleration", variable=self._gpu_var, font=self._font_main)
         gpu.grid(row=1, column=0, columnspan=2, sticky="w", pady=(_INNER_PADY, 0))
         self._config_widgets.append(gpu)
 
-        ctk.CTkLabel(body, text="OCR 线程数", font=self._font_main).grid(
+        ctk.CTkLabel(body, text="OCR Threads", font=self._font_main).grid(
             row=1, column=2, sticky="e", padx=(0, 8), pady=(_INNER_PADY, 0)
         )
         self._threads_var = ctk.StringVar(value=str(DEFAULT_MAX_INFERENCE_THREADS))
@@ -291,13 +337,13 @@ class MainWindow:
         self._threads_entry.grid(row=1, column=3, sticky="w", pady=(_INNER_PADY, 0))
         self._config_widgets.append(self._threads_entry)
 
-        ctk.CTkLabel(body, text="负值 = 不限", font=self._font_main, text_color="#A8A293").grid(
+        ctk.CTkLabel(body, text="Negative = unlimited", font=self._font_main, text_color="#A8A293").grid(
             row=1, column=4, columnspan=2, sticky="w", pady=(_INNER_PADY, 0)
         )
 
     def _build_region_group(self) -> None:
         """构建「捕获区域」分组：全屏/手动切换、坐标输入与框选/选屏按钮。"""
-        panel = self._make_panel("捕获区域")
+        panel = self._make_panel("Capture Region")
         panel.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, _ROW_GAP))
         body = ctk.CTkFrame(panel, fg_color="transparent", corner_radius=0)
         body.pack(fill="x", padx=14, pady=(4, 14))
@@ -307,7 +353,7 @@ class MainWindow:
         self._region_mode_var = ctk.StringVar(value="fullscreen")
         fullscreen = ctk.CTkRadioButton(
             body,
-            text="全屏捕获",
+            text="Full Screen",
             value="fullscreen",
             variable=self._region_mode_var,
             command=self._on_region_mode_change,
@@ -316,7 +362,7 @@ class MainWindow:
         fullscreen.grid(row=0, column=0, sticky="w")
         manual = ctk.CTkRadioButton(
             body,
-            text="手动指定",
+            text="Manual",
             value="manual",
             variable=self._region_mode_var,
             command=self._on_region_mode_change,
@@ -327,7 +373,7 @@ class MainWindow:
 
         screen_btn = self._make_button(
             body,
-            "选择屏幕…",
+            "Select Screen...",
             self._on_select_screen,
             fg_color="#2A2C36",
             hover_color="#343744",
@@ -339,7 +385,7 @@ class MainWindow:
 
         select_btn = self._make_button(
             body,
-            "框选区域…",
+            "Select Region...",
             self._on_select_region,
             fg_color="#2A2C36",
             hover_color="#343744",
@@ -350,7 +396,7 @@ class MainWindow:
         self._config_widgets.append(select_btn)
 
         self._region_entries: list[ctk.CTkEntry] = []
-        for i, name in enumerate(("左", "上", "右", "下")):
+        for i, name in enumerate(("Left", "Top", "Right", "Bottom")):
             ctk.CTkLabel(body, text=name, font=self._font_main).grid(
                 row=1, column=i * 2, sticky="e", padx=(0, 8), pady=(_INNER_PADY, 0)
             )
@@ -449,30 +495,36 @@ class MainWindow:
             logger.info("Capture monitor changed, manual region cleared. Please select the region again.")
 
     def _build_voice_group(self) -> None:
-        """构建「语音」分组：音色与 vits 模型路径。"""
-        panel = self._make_panel("语音")
+        """构建「语音」分组：音色、按说话人切换开关与 vits 模型路径。"""
+        panel = self._make_panel("Voice")
         panel.grid(row=2, column=0, sticky="nsew", padx=(0, _ROW_GAP))
         body = ctk.CTkFrame(panel, fg_color="transparent", corner_radius=0)
         body.pack(fill="both", expand=True, padx=14, pady=(4, 14))
         body.grid_columnconfigure(1, weight=1)
 
-        ctk.CTkLabel(body, text="TTS 音色", font=self._font_main).grid(row=0, column=0, sticky="e", padx=(0, 8))
+        ctk.CTkLabel(body, text="TTS Voice", font=self._font_main).grid(row=0, column=0, sticky="e", padx=(0, 8))
         self._voice_var = ctk.StringVar(value=DEFAULT_VOICE)
-        voice = ctk.CTkEntry(body, textvariable=self._voice_var, width=280, font=self._font_main)
-        voice.grid(row=0, column=1, sticky="ew")
-        self._config_widgets.append(voice)
+        self._voice_box = ctk.CTkComboBox(
+            body,
+            values=_VOICE_PRESETS,
+            variable=self._voice_var,
+            width=260,
+            font=self._font_main,
+        )
+        self._voice_box.grid(row=0, column=1, columnspan=2, sticky="ew")
+        self._config_widgets.append(self._voice_box)
 
-        ctk.CTkLabel(body, text="模型路径", font=self._font_main).grid(
+        ctk.CTkLabel(body, text="Model Path", font=self._font_main).grid(
             row=1, column=0, sticky="e", padx=(0, 8), pady=(_INNER_PADY, 0)
         )
         self._model_path_var = ctk.StringVar(value="")
-        self._model_path_entry = ctk.CTkEntry(body, textvariable=self._model_path_var, width=280, font=self._font_main)
+        self._model_path_entry = ctk.CTkEntry(body, textvariable=self._model_path_var, width=220, font=self._font_main)
         self._model_path_entry.grid(row=1, column=1, sticky="ew", pady=(_INNER_PADY, 0))
         self._config_widgets.append(self._model_path_entry)
 
         browse = self._make_button(
             body,
-            "浏览…",
+            "Browse...",
             self._on_browse_model,
             fg_color="#2A2C36",
             hover_color="#343744",
@@ -482,41 +534,105 @@ class MainWindow:
         browse.grid(row=1, column=2, sticky="w", padx=(6, 0), pady=(_INNER_PADY, 0))
         self._browse_btn = browse
         self._config_widgets.append(browse)
+
+        toggles = ctk.CTkFrame(body, fg_color="transparent", corner_radius=0)
+        toggles.grid(row=2, column=0, columnspan=2, sticky="w", pady=(_INNER_PADY, 0))
+        self._speaker_voice_var = ctk.BooleanVar(value=True)
+        speaker_voice = ctk.CTkSwitch(
+            toggles,
+            text="Per-Speaker Voices",
+            variable=self._speaker_voice_var,
+            font=self._font_main,
+        )
+        speaker_voice.pack(side="left", padx=(0, 12))
+        self._config_widgets.append(speaker_voice)
+
+        self._vision_casting_var = ctk.BooleanVar(value=True)
+        vision_casting = ctk.CTkSwitch(
+            toggles,
+            text="AI Visual Casting",
+            variable=self._vision_casting_var,
+            font=self._font_main,
+        )
+        vision_casting.pack(side="left")
+        self._config_widgets.append(vision_casting)
+
+        actions = ctk.CTkFrame(body, fg_color="transparent", corner_radius=0)
+        actions.grid(row=2, column=2, sticky="e", padx=(6, 0), pady=(_INNER_PADY, 0))
+
+        self._download_kokoro_btn = self._make_button(
+            actions,
+            "Download Kokoro",
+            self._on_download_kokoro,
+            fg_color="#2A2C36",
+            hover_color="#343744",
+            text_color="#D3BC8E",
+            height=30,
+        )
+        self._download_kokoro_btn.pack(side="left", padx=(0, 6))
+
+        manage_btn = self._make_button(
+            actions,
+            "Manage Voices...",
+            self._on_manage_voices,
+            fg_color="#2A2C36",
+            hover_color="#343744",
+            text_color="#D3BC8E",
+            height=30,
+        )
+        manage_btn.pack(side="left")
         self._on_tts_backend_change()
 
     def _build_advanced_group(self) -> None:
         """构建「高级」分组：帧率、步长、识别语言与行为开关。"""
-        panel = self._make_panel("高级")
+        panel = self._make_panel("Advanced")
         panel.grid(row=2, column=1, sticky="nsew")
         body = ctk.CTkFrame(panel, fg_color="transparent", corner_radius=0)
         body.pack(fill="x", padx=14, pady=(4, 14))
 
         ctk.CTkLabel(body, text="FPS", font=self._font_main).grid(row=0, column=0, sticky="e", padx=(0, 8))
         self._fps_var = ctk.StringVar(value=str(DEFAULT_FPS))
-        self._fps_entry = self._make_numeric_entry(body, self._fps_var, width=60)
-        self._fps_entry.grid(row=0, column=1, sticky="w", padx=(0, _FIELD_GAP * 2))
+        self._fps_entry = self._make_numeric_entry(body, self._fps_var, width=56)
+        self._fps_entry.grid(row=0, column=1, sticky="w", padx=(0, _FIELD_GAP))
         self._config_widgets.append(self._fps_entry)
 
-        ctk.CTkLabel(body, text="帧比对步长", font=self._font_main).grid(row=0, column=2, sticky="e", padx=(0, 8))
+        ctk.CTkLabel(body, text="Diff Step", font=self._font_main).grid(row=0, column=2, sticky="e", padx=(0, 8))
         self._step_var = ctk.StringVar(value=str(DEFAULT_FRAME_SIMILARITY_STEP))
-        self._step_entry = self._make_numeric_entry(body, self._step_var, width=60)
+        self._step_entry = self._make_numeric_entry(body, self._step_var, width=56)
         self._step_entry.grid(row=0, column=3, sticky="w")
         self._config_widgets.append(self._step_entry)
 
-        ctk.CTkLabel(body, text="识别语言", font=self._font_main).grid(
-            row=0, column=4, sticky="e", padx=(_FIELD_GAP * 2, 8)
+        ctk.CTkLabel(body, text="OCR Lang", font=self._font_main).grid(
+            row=0, column=4, sticky="e", padx=(_FIELD_GAP, 8)
         )
         self._language_var = ctk.StringVar(value=DEFAULT_LANGUAGE)
-        language = ctk.CTkEntry(body, textvariable=self._language_var, width=80, font=self._font_main)
+        language = ctk.CTkComboBox(
+            body,
+            values=_LANGUAGE_PRESETS,
+            variable=self._language_var,
+            width=96,
+            font=self._font_main,
+        )
         language.grid(row=0, column=5, sticky="w")
         self._config_widgets.append(language)
 
+        ctk.CTkLabel(body, text="Debounce (ms)", font=self._font_main).grid(
+            row=1, column=0, columnspan=2, sticky="e", padx=(0, 8), pady=(_INNER_PADY, 0)
+        )
+        self._debounce_var = ctk.StringVar(value=str(DEFAULT_DEBOUNCE_MS))
+        self._debounce_entry = self._make_numeric_entry(body, self._debounce_var, width=72)
+        self._debounce_entry.grid(row=1, column=2, sticky="w", pady=(_INNER_PADY, 0))
+        self._config_widgets.append(self._debounce_entry)
+        ctk.CTkLabel(body, text="0 = immediate", font=self._font_main, text_color="#A8A293").grid(
+            row=1, column=3, columnspan=3, sticky="w", padx=(6, 0), pady=(_INNER_PADY, 0)
+        )
+
         switches = ctk.CTkFrame(body, fg_color="transparent", corner_radius=0)
-        switches.grid(row=1, column=0, columnspan=6, sticky="w", pady=(_INNER_PADY, 0))
+        switches.grid(row=2, column=0, columnspan=6, sticky="w", pady=(_INNER_PADY, 0))
         self._verbose_var = ctk.BooleanVar(value=False)
         verbose = ctk.CTkSwitch(
             switches,
-            text="Debug 日志",
+            text="Debug Log",
             variable=self._verbose_var,
             command=self._on_verbose_toggle,
             font=self._font_main,
@@ -525,13 +641,13 @@ class MainWindow:
         self._config_widgets.append(verbose)
 
         self._full_frame_var = ctk.BooleanVar(value=False)
-        full_frame = ctk.CTkSwitch(switches, text="整帧处理", variable=self._full_frame_var, font=self._font_main)
+        full_frame = ctk.CTkSwitch(switches, text="Full Frame", variable=self._full_frame_var, font=self._font_main)
         full_frame.pack(side="left", padx=(0, 14))
         self._config_widgets.append(full_frame)
 
         self._text_direction_var = ctk.BooleanVar(value=False)
         direction = ctk.CTkSwitch(
-            switches, text="文字方向检测", variable=self._text_direction_var, font=self._font_main
+            switches, text="Text Direction", variable=self._text_direction_var, font=self._font_main
         )
         direction.pack(side="left")
         self._config_widgets.append(direction)
@@ -561,12 +677,12 @@ class MainWindow:
 
         self._status_dot = ctk.CTkLabel(bar, text="●", font=self._font_dot, text_color=_STATUS_COLORS[RunnerState.IDLE])
         self._status_dot.grid(row=0, column=0, sticky="w")
-        self._status_text = ctk.CTkLabel(bar, text="空闲", font=self._font_main, anchor="w")
+        self._status_text = ctk.CTkLabel(bar, text="Idle", font=self._font_main, anchor="w")
         self._status_text.grid(row=0, column=0, sticky="w", padx=(26, 0))
 
         self._start_btn = self._make_button(
             bar,
-            "开  始",
+            "Start",
             self._on_start,
             fg_color="#C9A76F",
             hover_color="#D3BC8E",
@@ -579,7 +695,7 @@ class MainWindow:
 
         self._stop_btn = self._make_button(
             bar,
-            "停  止",
+            "Stop",
             self._on_stop,
             fg_color="#8F3E3E",
             hover_color="#A84E4E",
@@ -638,30 +754,28 @@ class MainWindow:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _read_int(var: ctk.StringVar, widget: Any, label: str, *, positive: bool) -> int:
-        """从 StringVar 读取整数并按规则校验。
-
-        Args:
-            var: 承载文本的变量。
-            widget: 校验失败时需聚焦的控件。
-            label: 字段名，用于错误提示。
-            positive: True 时要求大于 0；False 时要求非 0（正负均可）。
-
-        Returns:
-            解析后的整数。
-
-        Raises:
-            _ValidationError: 非整数或不满足取值约束。
-        """
+    def _read_int(
+        var: ctk.StringVar,
+        widget: Any,
+        label: str,
+        *,
+        positive: bool,
+        allow_zero: bool = False,
+    ) -> int:
+        """从 StringVar 读取整数并按规则校验。"""
         raw = var.get().strip()
         try:
             value = int(raw)
         except ValueError as exc:
-            raise _ValidationError(widget, f"{label} 必须为整数。") from exc
+            raise _ValidationError(widget, f"{label} must be an integer.") from exc
+        if allow_zero:
+            if value < 0:
+                raise _ValidationError(widget, f"{label} must be >= 0.")
+            return value
         if positive and value <= 0:
-            raise _ValidationError(widget, f"{label} 必须为正整数。")
+            raise _ValidationError(widget, f"{label} must be a positive integer.")
         if not positive and value == 0:
-            raise _ValidationError(widget, f"{label} 不能为 0（正数=线程上限，负数=不限）。")
+            raise _ValidationError(widget, f"{label} cannot be 0 (positive = limit, negative = unlimited).")
         return value
 
     def _read_region(self) -> Region | None:
@@ -681,7 +795,7 @@ class MainWindow:
             try:
                 values.append(int(raw))
             except ValueError as exc:
-                raise _ValidationError(entry, "区域坐标必须为整数。") from exc
+                raise _ValidationError(entry, "Region coordinates must be integers.") from exc
         try:
             return Region(left=values[0], top=values[1], right=values[2], bottom=values[3])
         except ValueError as exc:
@@ -697,12 +811,19 @@ class MainWindow:
             _ValidationError: 表单取值非法时抛出，携带需聚焦的控件。
         """
         fps = self._read_int(self._fps_var, self._fps_entry, "FPS", positive=True)
-        step = self._read_int(self._step_var, self._step_entry, "帧比对步长", positive=True)
-        threads = self._read_int(self._threads_var, self._threads_entry, "OCR 线程数", positive=False)
+        step = self._read_int(self._step_var, self._step_entry, "Diff Step", positive=True)
+        threads = self._read_int(self._threads_var, self._threads_entry, "OCR Threads", positive=False)
+        debounce_ms = self._read_int(
+            self._debounce_var,
+            self._debounce_entry,
+            "Debounce (ms)",
+            positive=False,
+            allow_zero=True,
+        )
         region = self._read_region()
         model_path = self._model_path_var.get().strip() or None
         if self._tts_var.get() == "vits" and model_path is None:
-            raise _ValidationError(self._model_path_entry, "使用 vits 后端必须指定模型路径。")
+            raise _ValidationError(self._model_path_entry, "A model path is required when using the VITS backend.")
 
         return AppConfig(
             capture_backend=self._capture_var.get(),
@@ -720,6 +841,9 @@ class MainWindow:
             ocr_threads=threads,
             full_frame=self._full_frame_var.get(),
             text_direction=self._text_direction_var.get(),
+            speaker_voice=self._speaker_voice_var.get(),
+            vision_casting=self._vision_casting_var.get(),
+            debounce_ms=debounce_ms,
         )
 
     def _collect_config(self) -> AppConfig | None:
@@ -731,7 +855,7 @@ class MainWindow:
         try:
             return self._build_config()
         except _ValidationError as exc:
-            messagebox.showwarning("配置有误", str(exc), parent=self._root)
+            messagebox.showwarning("Invalid Configuration", str(exc), parent=self._root)
             exc.widget.focus_set()
             return None
 
@@ -785,6 +909,9 @@ class MainWindow:
         self._verbose_var.set(config.verbose)
         self._full_frame_var.set(config.full_frame)
         self._text_direction_var.set(config.text_direction)
+        self._speaker_voice_var.set(config.speaker_voice)
+        self._vision_casting_var.set(config.vision_casting)
+        self._debounce_var.set(str(config.debounce_ms))
         self._apply_region(config.region)
         # 紧跟区域回填：_sync_monitor_picker 只切换下拉框，不会清空已填坐标
         self._sync_monitor_picker(config.monitor)
@@ -829,7 +956,7 @@ class MainWindow:
             detail: 附加说明文案。
         """
         view = _STATE_VIEWS[state]
-        suffix = f"（{detail}）" if detail and state is not RunnerState.IDLE else ""
+        suffix = f" ({detail})" if detail and state is not RunnerState.IDLE else ""
         self._status_dot.configure(text_color=view.dot)
         self._status_text.configure(text=view.text + suffix)
         can_edit = state in (RunnerState.IDLE, RunnerState.FAILED)
@@ -851,16 +978,39 @@ class MainWindow:
         for entry in self._region_entries:
             entry.configure(state=state)
 
-    def _on_tts_backend_change(self, _choice: str | None = None) -> None:
-        """TTS 后端切换：仅 vits 需要模型路径，其余场景禁用路径输入。
+    def _on_tts_backend_change(self, choice: str | None = None) -> None:
+        """Update voice presets, model-path controls, and Kokoro download button on backend switch."""
+        from genshin_voice_over.tts.backends.chatterbox_engine import (
+            DEFAULT_CHATTERBOX_VOICE,
+            list_local_chatterbox_voices,
+        )
 
-        Args:
-            _choice: CTkOptionMenu command 透传的当前选中项（未使用）。
-        """
-        enabled = self._tts_var.get() == "vits"
-        state = "normal" if enabled else "disabled"
+        backend = self._tts_var.get()
+        is_kokoro = backend == "kokoro"
+        is_chatterbox = backend == "chatterbox"
+        model_enabled = backend in ("vits", "kokoro", "chatterbox")
+        state = "normal" if model_enabled else "disabled"
         self._model_path_entry.configure(state=state)
         self._browse_btn.configure(state=state)
+        self._download_kokoro_btn.configure(state="normal" if is_kokoro else "disabled")
+
+        if is_kokoro:
+            presets = _KOKORO_VOICE_PRESETS
+        elif is_chatterbox:
+            presets = list_local_chatterbox_voices() or [DEFAULT_CHATTERBOX_VOICE]
+        else:
+            presets = _VOICE_PRESETS
+        self._voice_box.configure(values=presets)
+
+        # Auto-swap voice preset when user manually switches TTS backend
+        if choice is not None:
+            current_voice = self._voice_var.get().strip()
+            if is_kokoro and current_voice not in _KOKORO_VOICE_PRESETS:
+                self._voice_var.set("af_heart")
+            elif is_chatterbox and current_voice not in presets:
+                self._voice_var.set(DEFAULT_CHATTERBOX_VOICE if DEFAULT_CHATTERBOX_VOICE in presets else presets[0])
+            elif backend == "edge" and ("-" not in current_voice or not current_voice):
+                self._voice_var.set("en-US-JennyNeural")
 
     def _on_verbose_toggle(self) -> None:
         """verbose 开关即时切换根日志级别与日志落盘，无需重启应用。
@@ -876,11 +1026,46 @@ class MainWindow:
         else:
             detach_file_logging()
 
+    def _on_manage_voices(self) -> None:
+        """Open the Character Voices Manager modal for the currently selected TTS backend."""
+        VoiceProfilesDialog(
+            self._root,
+            backend=self._tts_var.get(),
+            default_voice=self._voice_var.get().strip() or DEFAULT_VOICE,
+            model_path=self._model_path_var.get().strip() or None,
+        )
+
+    def _on_download_kokoro(self) -> None:
+        """Download official Kokoro-82M ONNX model files in a background thread."""
+        from genshin_voice_over.tts.backends.kokoro_engine import download_kokoro_models, kokoro_models_present
+
+        model_path = self._model_path_var.get().strip() or None
+        if kokoro_models_present(model_path):
+            logger.info("Kokoro v1.0 model files are already downloaded and ready.")
+            return
+
+        self._download_kokoro_btn.configure(state="disabled")
+        logger.info("Starting download of Kokoro v1.0 model files (~337 MB)...")
+
+        def _worker() -> None:
+            try:
+                onnx_path, _voices_path = download_kokoro_models()
+                logger.info("Kokoro models ready at %s", onnx_path.parent)
+            except Exception as exc:  # noqa: BLE001 - log download failure without crashing GUI
+                logger.error("Failed to download Kokoro models: %s", exc)
+            finally:
+                try:
+                    self._root.after(0, self._on_tts_backend_change)
+                except Exception:  # noqa: BLE001 - root destroyed
+                    return
+
+        threading.Thread(target=_worker, name="kokoro-download", daemon=True).start()
+
     def _on_browse_model(self) -> None:
         """弹出文件选择对话框，选取 vits 模型文件并回填路径。"""
         path = filedialog.askopenfilename(
-            title="选择 vits 模型文件",
-            filetypes=[("模型文件", "*.onnx *.pth *.json"), ("所有文件", "*.*")],
+            title="Select VITS Model File",
+            filetypes=[("Model Files", "*.onnx *.pth *.json"), ("All Files", "*.*")],
             parent=self._root,
         )
         if path:

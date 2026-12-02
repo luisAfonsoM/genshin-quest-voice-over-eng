@@ -145,6 +145,11 @@ class DialogueGateConfig:
     dialogue_cx_max: float = 0.62
     dialogue_cy_min: float = 0.70
     dialogue_cy_max: float = 0.90
+    # Multi-line continuation (e.g. 3rd/4th wrapped line of English dialogue):
+    # only allowed directly below an already-accepted dialogue line, keeping standalone
+    # HUD rows (Lv.90 at 0.917, button hints at 0.932) blocked on non-dialogue screens.
+    dialogue_continuation_cy_max: float = 0.96
+    dialogue_continuation_gap_max: float = 0.08
     speaker_cy_min: float = 0.72
     speaker_cy_max: float = 0.82
     pure_white_value_min: float = 160.0
@@ -578,6 +583,7 @@ def _classify_with_visuals(
     roles: list[BoxRole] = [BoxRole.NOISE] * len(boxes)
     speaker_indices: list[int] = []
     kept_pure_white = 0
+    lowest_dialogue_cy: float | None = None
 
     for index, (box, visual) in enumerate(zip(boxes, visuals, strict=True)):
         geometry = _geometry(box, ref_width, ref_height)
@@ -598,18 +604,32 @@ def _classify_with_visuals(
         # 宁可漏读一句，也不要把说话人名字当对白朗读出来。
         if visual is None:
             continue
-        if not _is_inside_dialogue_window(geometry, config, cy):
+        in_window = _is_inside_dialogue_window(geometry, config, cy)
+        if (
+            not in_window
+            and lowest_dialogue_cy is not None
+            and cy is not None
+            and config.dialogue_cx_min <= geometry.center_x_ratio <= config.dialogue_cx_max
+            and cy <= config.dialogue_continuation_cy_max
+            and 0.0 <= (cy - lowest_dialogue_cy) <= config.dialogue_continuation_gap_max
+        ):
+            in_window = True
+        if not in_window:
             continue
         if filter_ui_noise(box.text) is None:
             continue
         if _is_dialogue_white(visual, config):
             roles[index] = BoxRole.DIALOGUE
+            if cy is not None:
+                lowest_dialogue_cy = cy if lowest_dialogue_cy is None else max(lowest_dialogue_cy, cy)
             continue
         # 主颜色规则要求暖调低饱和灰，实机帧的纯白对白会落在下界之外，
         # 交给纯白备份路径按「明度 + 宽度 + 高度 + 局部背景」复核。
         if _is_pure_white_dialogue(visual, geometry, config):
             roles[index] = BoxRole.DIALOGUE
             kept_pure_white += 1
+            if cy is not None:
+                lowest_dialogue_cy = cy if lowest_dialogue_cy is None else max(lowest_dialogue_cy, cy)
 
     speaker_indices.sort(key=lambda index: _center_y(boxes[index]))
     for order, index in enumerate(speaker_indices):
@@ -631,6 +651,39 @@ def _classify_with_visuals(
     return classified
 
 
+_LATIN_LEFT_PUNCT = frozenset(".,!?;:'\")]")
+_LATIN_RIGHT_PUNCT = frozenset("([\"'")
+
+
+def _needs_space_between(left: str, right: str) -> bool:
+    """Return True when joining two OCR segments requires an inserted space (Latin/ASCII boundaries)."""
+    if not left or not right:
+        return False
+    last_ch = left[-1]
+    first_ch = right[0]
+    if last_ch.isspace() or first_ch.isspace():
+        return False
+    left_is_latin = (last_ch.isascii() and last_ch.isalnum()) or last_ch in _LATIN_LEFT_PUNCT
+    right_is_latin = (first_ch.isascii() and first_ch.isalnum()) or first_ch in _LATIN_RIGHT_PUNCT
+    return left_is_latin and right_is_latin
+
+
+def join_ocr_segments(segments: list[str]) -> str:
+    """Join OCR text boxes with CJK-aware spacing.
+
+    Inserts a single space across ASCII/Latin boundaries (e.g. wrapped English lines or split words)
+    while keeping CJK concatenation space-free.
+    """
+    parts: list[str] = []
+    for seg in segments:
+        if not seg:
+            continue
+        if parts and _needs_space_between(parts[-1], seg):
+            parts.append(" ")
+        parts.append(seg)
+    return "".join(parts)
+
+
 def split_dialogue_parts(classified: list[ClassifiedBox]) -> DialogueParts:
     """按角色把分类结果汇总为对白、说话人、头衔三部分。
 
@@ -650,4 +703,8 @@ def split_dialogue_parts(classified: list[ClassifiedBox]) -> DialogueParts:
             speaker.append(item.box.text)
         elif item.role is BoxRole.SPEAKER_TITLE:
             title.append(item.box.text)
-    return DialogueParts(dialogue="".join(dialogue), speaker="".join(speaker), title="".join(title))
+    return DialogueParts(
+        dialogue=join_ocr_segments(dialogue),
+        speaker=join_ocr_segments(speaker),
+        title=join_ocr_segments(title),
+    )

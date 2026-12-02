@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 import time
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -28,27 +29,38 @@ DEFAULT_DUMP_FILENAME = "last_capture.png"
 # 临时文件后缀：先写临时文件再原子替换，避免外部图片查看器读到半截文件
 _TEMP_SUFFIX = ".tmp"
 
+# 调试转储最小间隔（秒）：避免高频捕获时每帧同步编码 4K PNG 拖慢主循环（约 230ms/帧）
+_DEFAULT_MIN_INTERVAL_SECONDS = 2.0
+
 
 class FrameDumper:
     """调试帧转储器。
 
-    将每次捕获的帧覆盖写入应用目录下的固定文件，始终只保留最后一张。
-    落盘额外受日志级别门控：即使构造时启用，只要当前 logger 未处于
-    debug 级别也不会写盘——GUI 可在运行中切换 debug 开关而不重建引擎，
-    该门控让运行时切换即时生效。
+    将捕获帧异步覆盖写入应用目录下的固定文件，始终只保留最后一张。
+    落盘额外受日志级别与节流间隔门控，并在后台线程编码写盘，不阻塞捕获主循环。
 
     生命周期：构造 → dump() 循环（可 0 次）→ 丢弃。
     """
 
-    def __init__(self, enabled: bool = False, filename: str = DEFAULT_DUMP_FILENAME) -> None:
+    def __init__(
+        self,
+        enabled: bool = False,
+        filename: str = DEFAULT_DUMP_FILENAME,
+        min_interval_seconds: float = _DEFAULT_MIN_INTERVAL_SECONDS,
+    ) -> None:
         """初始化转储器。
 
         Args:
             enabled: 是否启用转储；False 时 dump() 恒为空操作。
             filename: 落盘文件名，相对应用本地目录。
+            min_interval_seconds: 两次写盘之间的最小节流间隔（秒）；0 表示不节流。
         """
         self._enabled = enabled
         self._filename = filename
+        self._min_interval = max(0.0, float(min_interval_seconds))
+        self._last_dump_ts: float = 0.0
+        self._lock = threading.Lock()
+        self._writing = False
         # 目录路径缓存；None 表示尚未创建（首次写盘时创建）
         self._directory: Path | None = None
 
@@ -67,20 +79,38 @@ class FrameDumper:
         return get_app_dir() / self._filename
 
     def dump(self, image: Any, output_format: Literal["bgr", "rgb", "pil"] = "bgr") -> None:
-        """转储一帧图像到应用本地目录，覆盖上一次写入的文件。
+        """异步转储一帧图像到应用本地目录，覆盖上一次写入的文件。
 
-        Args:
-            image: 捕获帧，numpy 数组格式（H×W×C）。
-            output_format: 图像通道顺序；"rgb" 时内部反转为 BGR 再交给编码器。
-                "pil" 输出当前无后端实现，按透传处理。
-
-        Returns:
-            None。未启用、非 debug 级别时静默返回；落盘失败仅记录一次
-            警告并自我禁用，不抛出异常。
+        节流且非阻塞：若距上次落盘不足 ``min_interval_seconds`` 或后台编码尚未完成，
+        直接跳过本帧，确保捕获主循环延迟保持在毫秒级。
         """
         if not self._enabled or not logger.isEnabledFor(logging.DEBUG):
             return
 
+        now = time.monotonic()
+        with self._lock:
+            if self._writing:
+                return
+            if (
+                self._min_interval > 0.0
+                and self._last_dump_ts > 0.0
+                and (now - self._last_dump_ts) < self._min_interval
+            ):
+                return
+            self._writing = True
+            self._last_dump_ts = now
+
+        # 拷贝待写帧以免捕获后端复用缓冲区；若对象不支持 copy 则透传
+        snapshot = image.copy() if hasattr(image, "copy") else image
+        worker = threading.Thread(
+            target=self._write_frame,
+            args=(snapshot, output_format),
+            name="frame-dumper",
+            daemon=True,
+        )
+        worker.start()
+
+    def _write_frame(self, image: Any, output_format: Literal["bgr", "rgb", "pil"]) -> None:
         start = time.perf_counter()
         try:
             cv2 = self._import_cv2()
@@ -92,6 +122,9 @@ class FrameDumper:
         except Exception as exc:  # noqa: BLE001 - 调试旁路失败不得影响捕获主流程
             self._disable(exc)
             return
+        finally:
+            with self._lock:
+                self._writing = False
 
         elapsed = (time.perf_counter() - start) * 1000
         logger.debug("Dumped capture frame to %s (%.1f ms)", target, elapsed)

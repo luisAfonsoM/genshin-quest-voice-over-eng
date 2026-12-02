@@ -28,9 +28,17 @@ import hashlib
 import logging
 import threading
 from dataclasses import dataclass
+from typing import Any
 
-from genshin_voice_over.app.speaker_gender import SpeakerGender, infer_gender, load_gender_overrides
-from genshin_voice_over.app.voice_map_store import load_voice_map, save_voice_map
+from genshin_voice_over.app.character_caster import (
+    AgeGroup,
+    CharacterProfile,
+    VoiceArchetype,
+    canonical_speaker_key,
+    cast_character,
+)
+from genshin_voice_over.app.speaker_gender import SpeakerGender, load_gender_overrides
+from genshin_voice_over.app.voice_map_store import DEFAULT_VOICE_MAP_BACKEND, load_voice_map, save_voice_map
 
 logger = logging.getLogger(__name__)
 
@@ -49,10 +57,14 @@ class CuratedVoice:
     Attributes:
         voice: 音色标识。
         gender: 该音色的性别，用于为说话人挑选性别相符的音色。
+        age_group: 音色适合的年龄段（child / young / adult / elder）。
+        archetypes: 音色适合的角色气质标签（noble / soldier / bright / scholar 等）。
     """
 
     voice: str
     gender: SpeakerGender
+    age_group: AgeGroup = AgeGroup.ADULT
+    archetypes: tuple[VoiceArchetype, ...] = ()
 
 
 # 内置精选的中文音色池。
@@ -78,6 +90,161 @@ CURATED_ZH_VOICES: tuple[CuratedVoice, ...] = (
     CuratedVoice("zh-TW-HsiaoYuNeural", SpeakerGender.FEMALE),  # 明亮
     CuratedVoice("zh-TW-YunJheNeural", SpeakerGender.MALE),  # 沉稳
 )
+
+# Curated English Edge TTS voice pool (en-US & en-GB), verified against live Edge TTS.
+CURATED_EN_VOICES: tuple[CuratedVoice, ...] = (
+    # en-US
+    CuratedVoice("en-US-JennyNeural", SpeakerGender.FEMALE, AgeGroup.YOUNG, (VoiceArchetype.WARM, VoiceArchetype.CALM)),
+    CuratedVoice("en-US-AriaNeural", SpeakerGender.FEMALE, AgeGroup.ADULT, (VoiceArchetype.NOBLE, VoiceArchetype.CALM)),
+    CuratedVoice("en-US-AvaNeural", SpeakerGender.FEMALE, AgeGroup.YOUNG, (VoiceArchetype.BRIGHT, VoiceArchetype.WARM)),
+    CuratedVoice(
+        "en-US-EmmaNeural", SpeakerGender.FEMALE, AgeGroup.ADULT, (VoiceArchetype.WARM, VoiceArchetype.SCHOLAR)
+    ),
+    CuratedVoice("en-US-MichelleNeural", SpeakerGender.FEMALE, AgeGroup.ADULT, (VoiceArchetype.SOLDIER,)),
+    CuratedVoice("en-US-AnaNeural", SpeakerGender.FEMALE, AgeGroup.CHILD, (VoiceArchetype.BRIGHT,)),
+    CuratedVoice("en-US-GuyNeural", SpeakerGender.MALE, AgeGroup.ADULT, (VoiceArchetype.WARM, VoiceArchetype.CALM)),
+    CuratedVoice("en-US-AndrewNeural", SpeakerGender.MALE, AgeGroup.YOUNG, (VoiceArchetype.WARM,)),
+    CuratedVoice(
+        "en-US-BrianNeural", SpeakerGender.MALE, AgeGroup.ADULT, (VoiceArchetype.CALM, VoiceArchetype.SCHOLAR)
+    ),
+    CuratedVoice(
+        "en-US-ChristopherNeural", SpeakerGender.MALE, AgeGroup.ADULT, (VoiceArchetype.SOLDIER, VoiceArchetype.NOBLE)
+    ),
+    CuratedVoice(
+        "en-US-EricNeural", SpeakerGender.MALE, AgeGroup.ADULT, (VoiceArchetype.GRUFF, VoiceArchetype.SOLDIER)
+    ),
+    CuratedVoice("en-US-RogerNeural", SpeakerGender.MALE, AgeGroup.ELDER, (VoiceArchetype.GRUFF, VoiceArchetype.WARM)),
+    CuratedVoice("en-US-SteffanNeural", SpeakerGender.MALE, AgeGroup.YOUNG, (VoiceArchetype.BRIGHT,)),
+    # en-GB
+    CuratedVoice(
+        "en-GB-SoniaNeural", SpeakerGender.FEMALE, AgeGroup.ADULT, (VoiceArchetype.NOBLE, VoiceArchetype.SCHOLAR)
+    ),
+    CuratedVoice(
+        "en-GB-LibbyNeural", SpeakerGender.FEMALE, AgeGroup.YOUNG, (VoiceArchetype.BRIGHT, VoiceArchetype.WARM)
+    ),
+    CuratedVoice("en-GB-MaisieNeural", SpeakerGender.FEMALE, AgeGroup.CHILD, (VoiceArchetype.BRIGHT,)),
+    CuratedVoice(
+        "en-GB-RyanNeural", SpeakerGender.MALE, AgeGroup.ADULT, (VoiceArchetype.NOBLE, VoiceArchetype.SOLDIER)
+    ),
+    CuratedVoice(
+        "en-GB-ThomasNeural", SpeakerGender.MALE, AgeGroup.ADULT, (VoiceArchetype.SCHOLAR, VoiceArchetype.CALM)
+    ),
+)
+
+# Curated Kokoro-82M English voice pool (verified against voices-v1.0.bin: 15 female, 12 male).
+CURATED_KOKORO_EN_VOICES: tuple[CuratedVoice, ...] = (
+    # American English Female
+    CuratedVoice("af_heart", SpeakerGender.FEMALE, AgeGroup.YOUNG, (VoiceArchetype.WARM, VoiceArchetype.BRIGHT)),
+    CuratedVoice("af_bella", SpeakerGender.FEMALE, AgeGroup.YOUNG, (VoiceArchetype.WARM, VoiceArchetype.CALM)),
+    CuratedVoice("af_aoede", SpeakerGender.FEMALE, AgeGroup.ADULT, (VoiceArchetype.NOBLE, VoiceArchetype.SOLDIER)),
+    CuratedVoice("af_kore", SpeakerGender.FEMALE, AgeGroup.ADULT, (VoiceArchetype.SOLDIER,)),
+    CuratedVoice("af_nicole", SpeakerGender.FEMALE, AgeGroup.CHILD, (VoiceArchetype.BRIGHT, VoiceArchetype.CALM)),
+    CuratedVoice("af_nova", SpeakerGender.FEMALE, AgeGroup.ADULT, (VoiceArchetype.CALM, VoiceArchetype.SCHOLAR)),
+    CuratedVoice("af_sarah", SpeakerGender.FEMALE, AgeGroup.ADULT, (VoiceArchetype.WARM,)),
+    CuratedVoice("af_sky", SpeakerGender.FEMALE, AgeGroup.CHILD, (VoiceArchetype.BRIGHT,)),
+    CuratedVoice("af_jessica", SpeakerGender.FEMALE, AgeGroup.ADULT, (VoiceArchetype.SOLDIER, VoiceArchetype.NOBLE)),
+    CuratedVoice("af_river", SpeakerGender.FEMALE, AgeGroup.YOUNG, (VoiceArchetype.CALM,)),
+    CuratedVoice("af_alloy", SpeakerGender.FEMALE, AgeGroup.ADULT, (VoiceArchetype.NEUTRAL,)),
+    # British English Female
+    CuratedVoice("bf_emma", SpeakerGender.FEMALE, AgeGroup.ADULT, (VoiceArchetype.NOBLE, VoiceArchetype.SCHOLAR)),
+    CuratedVoice("bf_isabella", SpeakerGender.FEMALE, AgeGroup.ADULT, (VoiceArchetype.NOBLE, VoiceArchetype.WARM)),
+    CuratedVoice("bf_alice", SpeakerGender.FEMALE, AgeGroup.ELDER, (VoiceArchetype.WARM, VoiceArchetype.SCHOLAR)),
+    CuratedVoice("bf_lily", SpeakerGender.FEMALE, AgeGroup.YOUNG, (VoiceArchetype.BRIGHT,)),
+    # American English Male
+    CuratedVoice("am_adam", SpeakerGender.MALE, AgeGroup.ADULT, (VoiceArchetype.SOLDIER, VoiceArchetype.GRUFF)),
+    CuratedVoice("am_michael", SpeakerGender.MALE, AgeGroup.ADULT, (VoiceArchetype.WARM, VoiceArchetype.CALM)),
+    CuratedVoice("am_fenrir", SpeakerGender.MALE, AgeGroup.ADULT, (VoiceArchetype.GRUFF, VoiceArchetype.SOLDIER)),
+    CuratedVoice("am_liam", SpeakerGender.MALE, AgeGroup.YOUNG, (VoiceArchetype.BRIGHT, VoiceArchetype.WARM)),
+    CuratedVoice("am_echo", SpeakerGender.MALE, AgeGroup.ADULT, (VoiceArchetype.CALM,)),
+    CuratedVoice("am_eric", SpeakerGender.MALE, AgeGroup.ADULT, (VoiceArchetype.WARM,)),
+    CuratedVoice("am_onyx", SpeakerGender.MALE, AgeGroup.ELDER, (VoiceArchetype.GRUFF, VoiceArchetype.NOBLE)),
+    CuratedVoice("am_puck", SpeakerGender.MALE, AgeGroup.CHILD, (VoiceArchetype.BRIGHT,)),
+    # British English Male
+    CuratedVoice("bm_george", SpeakerGender.MALE, AgeGroup.ELDER, (VoiceArchetype.SCHOLAR, VoiceArchetype.NOBLE)),
+    CuratedVoice("bm_daniel", SpeakerGender.MALE, AgeGroup.ADULT, (VoiceArchetype.NOBLE, VoiceArchetype.SCHOLAR)),
+    CuratedVoice("bm_fable", SpeakerGender.MALE, AgeGroup.YOUNG, (VoiceArchetype.BRIGHT,)),
+    CuratedVoice("bm_lewis", SpeakerGender.MALE, AgeGroup.ELDER, (VoiceArchetype.CALM, VoiceArchetype.SCHOLAR)),
+)
+
+
+def normalize_character_slug(name: str) -> str:
+    """Normalize a speaker name or filename stem into a space-insensitive lookup key."""
+    return canonical_speaker_key(name)
+
+
+def _infer_chatterbox_voice_meta(voice_name: str) -> tuple[AgeGroup, tuple[VoiceArchetype, ...]]:
+    """Infer age group and archetypes from a Chatterbox reference ``.wav`` filename."""
+    lower = voice_name.lower()
+    if any(tok in lower for tok in ("child", "kid", "ana", "maisie", "puck", "sky")):
+        age = AgeGroup.CHILD
+    elif any(tok in lower for tok in ("elder", "old", "roger", "alice", "granny", "grandpa", "george")):
+        age = AgeGroup.ELDER
+    elif any(tok in lower for tok in ("young", "heart", "bella", "lily", "liam")):
+        age = AgeGroup.YOUNG
+    else:
+        age = AgeGroup.ADULT
+
+    archetypes: list[VoiceArchetype] = []
+    if any(tok in lower for tok in ("noble", "emma", "isabella", "aoede", "sonia", "refined")):
+        archetypes.append(VoiceArchetype.NOBLE)
+    if any(tok in lower for tok in ("soldier", "fenrir", "adam", "aoede", "guard", "knight", "firm")):
+        archetypes.append(VoiceArchetype.SOLDIER)
+    if any(tok in lower for tok in ("gruff", "fenrir", "roger", "onyx", "deep")):
+        archetypes.append(VoiceArchetype.GRUFF)
+    if any(tok in lower for tok in ("scholar", "george", "daniel", "lewis", "alice", "clear")):
+        archetypes.append(VoiceArchetype.SCHOLAR)
+    if any(tok in lower for tok in ("bright", "sky", "child", "ana", "maisie", "puck", "happy", "lively")):
+        archetypes.append(VoiceArchetype.BRIGHT)
+    if any(tok in lower for tok in ("warm", "heart", "bella", "michael", "elder", "gentle")):
+        archetypes.append(VoiceArchetype.WARM)
+    if any(tok in lower for tok in ("calm", "lewis", "daniel", "soft")):
+        archetypes.append(VoiceArchetype.CALM)
+    return age, tuple(archetypes)
+
+
+_CURATED_POOLS_BY_LANG: dict[str, tuple[CuratedVoice, ...]] = {
+    "zh": CURATED_ZH_VOICES,
+    "en": CURATED_EN_VOICES,
+}
+
+
+def _voice_language_prefix(voice: str) -> str:
+    """Extract the lowercase language prefix from an Edge TTS voice name (e.g. 'en-US-JennyNeural' -> 'en')."""
+    head, sep, _ = voice.strip().partition("-")
+    return head.lower() if sep and head else ""
+
+
+def curated_voices_for_language(default_voice: str, *, backend: str = DEFAULT_VOICE_MAP_BACKEND) -> list[str]:
+    """Return all curated voices (including ``default_voice``) for the active backend and language.
+
+    Used by the GUI Voice Profiles Manager to populate dropdown options without
+    requiring a live network/model load first.
+    """
+    if backend == "kokoro":
+        voices = [entry.voice for entry in CURATED_KOKORO_EN_VOICES]
+        if default_voice and default_voice not in voices and "_" in default_voice:
+            voices.insert(0, default_voice)
+        return voices
+
+    if backend == "chatterbox":
+        from genshin_voice_over.tts.backends.chatterbox_engine import (
+            DEFAULT_CHATTERBOX_VOICE,
+            list_all_local_chatterbox_voices,
+        )
+
+        voices = list_all_local_chatterbox_voices()
+        if not voices:
+            voices = [DEFAULT_CHATTERBOX_VOICE]
+        if default_voice and default_voice not in voices and "-" not in default_voice:
+            voices.insert(0, default_voice)
+        return voices
+
+    lang = _voice_language_prefix(default_voice)
+    curated = _CURATED_POOLS_BY_LANG.get(lang, CURATED_EN_VOICES)
+    voices = [entry.voice for entry in curated]
+    if default_voice and default_voice not in voices:
+        voices.insert(0, default_voice)
+    return voices
 
 
 @dataclass(frozen=True)
@@ -110,30 +277,68 @@ class SpeakerVoiceRouter:
         available_voices: list[str] | None = None,
         *,
         enabled: bool = True,
+        backend: str = DEFAULT_VOICE_MAP_BACKEND,
+        vision_casting: bool = True,
     ) -> None:
-        """构造路由器并计算可用音色池。
-
-        Args:
-            default_voice: 无说话人或无法分配时使用的全局默认音色，不参与分配池。
-            available_voices: 引擎报告的可用音色（全语种）；None 或空时退化为
-                仅按精选池过滤，不再与运行时列表取交集。
-            enabled: 是否启用按说话人切换；关闭时 resolve() 恒返回默认音色。
-        """
+        """构造路由器并计算可用音色池。"""
         self._default_voice = default_voice
         self._enabled = enabled
-        self._pool = self._build_pool(default_voice, available_voices)
-        self._genders = {entry.voice: entry.gender for entry in CURATED_ZH_VOICES}
+        self._backend = backend
+        self._vision_casting = vision_casting
+        self._character_voices: dict[str, str] = self._build_character_voices(available_voices, backend=backend)
+        self._pool = self._build_pool(default_voice, available_voices, backend=backend)
+        all_curated = (*CURATED_ZH_VOICES, *CURATED_EN_VOICES, *CURATED_KOKORO_EN_VOICES)
+        self._genders: dict[str, SpeakerGender] = {entry.voice: entry.gender for entry in all_curated}
+        self._ages: dict[str, AgeGroup] = {entry.voice: entry.age_group for entry in all_curated}
+        self._archetypes: dict[str, tuple[VoiceArchetype, ...]] = {
+            entry.voice: entry.archetypes for entry in all_curated
+        }
+        if backend == "chatterbox":
+            from genshin_voice_over.tts.backends.chatterbox_engine import infer_chatterbox_voice_gender
+
+            for voice_name in self._pool:
+                inferred_g = infer_chatterbox_voice_gender(voice_name)
+                if inferred_g is not None:
+                    self._genders[voice_name] = inferred_g
+                age, archetypes = _infer_chatterbox_voice_meta(voice_name)
+                self._ages[voice_name] = age
+                self._archetypes[voice_name] = archetypes
         self._gender_overrides = load_gender_overrides()
-        self._mapping: dict[str, str] = load_voice_map() or {}
+        self._mapping: dict[str, str] = load_voice_map(backend=backend) or {}
         self._drop_stale_entries()
         logger.info(
-            "Speaker voice router ready: enabled=%s, default=%s, pool_size=%d, known_speakers=%d, gender_overrides=%d",
+            "Speaker voice router ready: enabled=%s, backend=%s, vision_casting=%s, default=%s, pool_size=%d, character_voices=%d, known_speakers=%d, gender_overrides=%d",
             enabled,
+            backend,
+            vision_casting,
             default_voice,
             len(self._pool),
+            len(self._character_voices),
             len(self._mapping),
             len(self._gender_overrides),
         )
+
+    @staticmethod
+    def _build_character_voices(
+        available_voices: list[str] | None,
+        *,
+        backend: str = DEFAULT_VOICE_MAP_BACKEND,
+    ) -> dict[str, str]:
+        """Extract exact named-character clips (``char/<name>``) into a normalized slug lookup."""
+        if backend != "chatterbox":
+            return {}
+        if available_voices is not None:
+            raw = [v for v in available_voices if v.startswith("char/")]
+        else:
+            from genshin_voice_over.tts.backends.chatterbox_engine import list_local_chatterbox_character_voices
+
+            raw = list_local_chatterbox_character_voices()
+        mapping: dict[str, str] = {}
+        for voice_id in raw:
+            slug = normalize_character_slug(voice_id[5:])
+            if slug:
+                mapping[slug] = voice_id
+        return mapping
 
     @property
     def pool(self) -> list[str]:
@@ -141,7 +346,12 @@ class SpeakerVoiceRouter:
         return list(self._pool)
 
     @staticmethod
-    def _build_pool(default_voice: str, available_voices: list[str] | None) -> list[str]:
+    def _build_pool(
+        default_voice: str,
+        available_voices: list[str] | None,
+        *,
+        backend: str = DEFAULT_VOICE_MAP_BACKEND,
+    ) -> list[str]:
         """构造实际参与分配的音色池。
 
         取「内置精选 ∩ 运行时可用」，再剔除全局默认音色。与运行时列表取交集
@@ -150,14 +360,53 @@ class SpeakerVoiceRouter:
         Args:
             default_voice: 全局默认音色，不参与分配。
             available_voices: 引擎报告的可用音色；None 或空时跳过交集。
+            backend: TTS 后端标识（"edge" / "kokoro" 等）。
 
         Returns:
             参与分配的音色列表，顺序与精选池一致。
         """
-        candidates = [entry.voice for entry in CURATED_ZH_VOICES if entry.voice != default_voice]
-        if available_voices:
-            available = set(available_voices)
-            candidates = [v for v in candidates if v in available]
+        if backend == "kokoro":
+            candidates = [entry.voice for entry in CURATED_KOKORO_EN_VOICES if entry.voice != default_voice]
+            if available_voices:
+                available = set(available_voices)
+                candidates = [v for v in candidates if v in available]
+            if not candidates:
+                logger.warning(
+                    "No usable Kokoro voice in pool (default=%s, available=%d); speaker voice switching disabled.",
+                    default_voice,
+                    len(available_voices or []),
+                )
+            return candidates
+
+        if backend == "chatterbox":
+            from genshin_voice_over.tts.backends.chatterbox_engine import list_local_chatterbox_voices
+
+            source = list(available_voices) if available_voices else list_local_chatterbox_voices()
+            # Keep dedicated named-character clips (char/*) out of the generic NPC pool
+            candidates = [v for v in source if v != default_voice and not v.startswith("char/")]
+            if not candidates:
+                logger.warning(
+                    "No usable Chatterbox voice in pool (default=%s, available=%d); speaker voice switching disabled.",
+                    default_voice,
+                    len(source),
+                )
+            return candidates
+
+        lang = _voice_language_prefix(default_voice)
+        curated = _CURATED_POOLS_BY_LANG.get(lang)
+        if curated is not None:
+            candidates = [entry.voice for entry in curated if entry.voice != default_voice]
+            if available_voices:
+                available = set(available_voices)
+                candidates = [v for v in candidates if v in available]
+        elif lang and available_voices:
+            prefix = f"{lang}-"
+            candidates = [v for v in available_voices if v.lower().startswith(prefix) and v != default_voice]
+        else:
+            candidates = [entry.voice for entry in CURATED_ZH_VOICES if entry.voice != default_voice]
+            if available_voices:
+                available = set(available_voices)
+                candidates = [v for v in candidates if v in available]
         if not candidates:
             logger.warning(
                 "No usable voice in pool (default=%s, available=%d); speaker voice switching disabled.",
@@ -172,8 +421,8 @@ class SpeakerVoiceRouter:
         音色池会随默认音色设置与 Edge 版本变化而改变，沿用失效音色会导致合成
         失败，故在启动时统一清理，让这些说话人重新分配。
         """
-        pool = set(self._pool)
-        stale = [speaker for speaker, voice in self._mapping.items() if voice not in pool]
+        valid_voices = set(self._pool) | set(self._character_voices.values())
+        stale = [speaker for speaker, voice in self._mapping.items() if voice not in valid_voices]
         for speaker in stale:
             logger.debug("Dropping stale voice mapping for speaker %s", speaker)
             self._mapping.pop(speaker, None)
@@ -196,40 +445,113 @@ class SpeakerVoiceRouter:
         digest = hashlib.sha256(speaker.encode("utf-8")).digest()
         return int.from_bytes(digest, "big") % size
 
-    def resolve(self, speaker: str) -> VoiceAssignment:
+    def resolve(
+        self,
+        speaker: str,
+        *,
+        title: str = "",
+        dialogue: str = "",
+        frame: Any = None,
+    ) -> VoiceAssignment:
         """解析说话人应使用的音色。
 
         Args:
             speaker: 说话人名字，可含「」等符号；空串表示未识别到说话人。
+            title: 可选的说话人头衔（用于辅助性别与气质推断）。
+            dialogue: 可选的当前对白正文（供首次角色视觉/文本定型使用）。
+            frame: 可选的当前完整游戏画面帧（供首次遇见新 NPC 时可选 Gemini Vision 定型）。
 
         Returns:
             音色解析结果。无说话人、音色池为空或功能关闭时返回默认音色。
         """
-        if not self._enabled or not speaker or not self._pool:
+        if not self._enabled or not speaker or (not self._pool and not self._character_voices):
             return VoiceAssignment(voice=self._default_voice, is_default=True)
 
+        # Exact named-character clip (e.g. voices/chatterbox/characters/paimon.wav -> char/paimon)
+        # takes priority automatically and skips Gemini Vision casting.
+        exact_voice = self._character_voices.get(normalize_character_slug(speaker))
+        if exact_voice is not None:
+            if self._mapping.get(speaker) != exact_voice:
+                with _MAP_LOCK:
+                    merged = load_voice_map(backend=self._backend) or {}
+                    merged.update(self._mapping)
+                    merged[speaker] = exact_voice
+                    self._mapping = merged
+                    save_voice_map(merged, backend=self._backend)
+                logger.info("Matched exact character voice %s for speaker %s", exact_voice, speaker)
+                return VoiceAssignment(voice=exact_voice, assigned_new=True)
+            return VoiceAssignment(voice=exact_voice)
+
         cached = self._mapping.get(speaker)
+        if cached is None:
+            canon = canonical_speaker_key(speaker)
+            if canon:
+                for existing_name, existing_voice in self._mapping.items():
+                    if canonical_speaker_key(existing_name) == canon:
+                        cached = existing_voice
+                        break
         if cached is not None:
             return VoiceAssignment(voice=cached)
 
-        gender = infer_gender(speaker, self._gender_overrides)
+        if not self._pool:
+            return VoiceAssignment(voice=self._default_voice, is_default=True)
+
+        profile = cast_character(
+            speaker,
+            title=title,
+            dialogue=dialogue,
+            frame=frame,
+            gender_overrides=self._gender_overrides,
+            allow_vision=self._vision_casting,
+        )
         with _MAP_LOCK:
-            # 锁内重读快照再合并：本进程可能同时存在多个路由器（Web 端每个请求
-            # 一个），若各自用持有的旧快照直接写回，后写的会整体覆盖先写的分配。
-            merged = load_voice_map() or {}
+            merged = load_voice_map(backend=self._backend) or {}
             merged.update(self._mapping)
-            voice = self._assign(speaker, gender, merged)
+            voice = self._assign(speaker, profile, merged)
             merged[speaker] = voice
             self._mapping = merged
-            if not save_voice_map(merged):
+            if not save_voice_map(merged, backend=self._backend):
                 logger.debug("Voice map persistence unavailable; assignment kept in memory only.")
         logger.info(
-            "Assigned voice %s to speaker %s (gender=%s)",
+            "Assigned voice %s to speaker %s (gender=%s, age=%s, archetype=%s, source=%s)",
             voice,
             speaker,
-            gender.value if gender is not None else "unknown",
+            profile.gender.value if profile.gender is not None else "unknown",
+            profile.age_group.value if profile.age_group is not None else "unknown",
+            profile.archetype.value if profile.archetype is not None else "neutral",
+            profile.source,
         )
         return VoiceAssignment(voice=voice, assigned_new=True)
+
+    def list_assignments(self) -> dict[str, str]:
+        """Return a shallow copy of current speaker-to-voice assignments."""
+        return dict(self._mapping)
+
+    def set_assignment(self, speaker: str, voice: str) -> None:
+        """Manually assign a voice to a speaker and persist immediately."""
+        if not speaker or not voice:
+            return
+        with _MAP_LOCK:
+            merged = load_voice_map(backend=self._backend) or {}
+            merged.update(self._mapping)
+            merged[speaker] = voice
+            self._mapping = merged
+            save_voice_map(merged, backend=self._backend)
+
+    def remove_assignment(self, speaker: str) -> None:
+        """Remove a speaker's saved voice assignment and persist immediately."""
+        with _MAP_LOCK:
+            merged = load_voice_map(backend=self._backend) or {}
+            merged.update(self._mapping)
+            merged.pop(speaker, None)
+            self._mapping = merged
+            save_voice_map(merged, backend=self._backend)
+
+    def clear_assignments(self) -> None:
+        """Clear all saved voice assignments for this backend."""
+        with _MAP_LOCK:
+            self._mapping = {}
+            save_voice_map({}, backend=self._backend)
 
     def _pool_for(self, gender: SpeakerGender | None) -> list[str]:
         """取得某性别可用的音色子池。
@@ -245,22 +567,7 @@ class SpeakerVoiceRouter:
         subset = [voice for voice in self._pool if self._genders.get(voice) is gender]
         return subset or self._pool
 
-    def _assign(self, speaker: str, gender: SpeakerGender | None, mapping: dict[str, str]) -> str:
-        """为说话人挑选音色，优先取哈希位，被占用则在池中循环顺延。
-
-        已知性别时**只在同性别子池内**挑选：子池耗尽也留在池内接受碰撞，不跨
-        到另一性别——同性共享一个声音，听感上远好过性别错配。
-
-        Args:
-            speaker: 说话人名字。
-            gender: 推断出的性别；None 表示不限制。
-            mapping: 用于判断哪些音色已占用的映射表，应包含磁盘快照与本次
-                会话的分配，避免与并发请求撞车。
-
-        Returns:
-            选中的音色；池中音色全部占用时回到哈希位接受碰撞。
-        """
-        candidates = self._pool_for(gender)
+    def _pick_from(self, speaker: str, candidates: list[str], mapping: dict[str, str]) -> str:
         size = len(candidates)
         start = self._stable_index(speaker, size)
         used = {voice for voice in mapping.values() if voice in set(candidates)}
@@ -269,3 +576,33 @@ class SpeakerVoiceRouter:
             if candidate not in used:
                 return candidate
         return candidates[start]
+
+    def _assign(self, speaker: str, profile: CharacterProfile, mapping: dict[str, str]) -> str:
+        """Select the best matching voice by gender -> age_group -> archetype -> unused slot."""
+        gender_pool = self._pool_for(profile.gender)
+
+        # Tier 1: Exact age_group (especially critical for CHILD / ELDER!) + archetype match
+        if profile.age_group is not None:
+            age_pool = [v for v in gender_pool if self._ages.get(v) is profile.age_group]
+            if age_pool:
+                if profile.archetype is not None:
+                    exact = [v for v in age_pool if profile.archetype in self._archetypes.get(v, ())]
+                    if exact:
+                        return self._pick_from(speaker, exact, mapping)
+                return self._pick_from(speaker, age_pool, mapping)
+
+        # Tier 2: Archetype match within gender pool (preferring unused voices)
+        if profile.archetype is not None:
+            arch_pool = [v for v in gender_pool if profile.archetype in self._archetypes.get(v, ())]
+            if arch_pool:
+                used = set(mapping.values())
+                if any(v not in used for v in arch_pool):
+                    return self._pick_from(speaker, arch_pool, mapping)
+
+        # Tier 3: Any unused gender-matched voice (avoiding child voices for non-child adults if possible)
+        if profile.age_group in (AgeGroup.ADULT, AgeGroup.ELDER):
+            non_child = [v for v in gender_pool if self._ages.get(v) is not AgeGroup.CHILD]
+            if non_child:
+                return self._pick_from(speaker, non_child, mapping)
+
+        return self._pick_from(speaker, gender_pool, mapping)

@@ -182,9 +182,13 @@ def downscale_to_max_side(image: object, max_side: int) -> object:
         scale = max_side / long_side
         new_h = max(1, round(height * scale))
         new_w = max(1, round(width * scale))
-        y = np.clip((np.arange(new_h) * height // new_h), 0, height - 1)
-        x = np.clip((np.arange(new_w) * width // new_w), 0, width - 1)
-        return image[y][:, x]
+        try:
+            import cv2  # Prefer area-averaged downscaling to avoid aliasing thin Latin glyphs on 4K frames
+        except ImportError:
+            y = np.clip((np.arange(new_h) * height // new_h), 0, height - 1)
+            x = np.clip((np.arange(new_w) * width // new_w), 0, width - 1)
+            return image[y][:, x]
+        return cv2.resize(image, (new_w, new_h), interpolation=cv2.INTER_AREA)
     if isinstance(image, bytes):
         # bytes 编码图像无法直接读取尺寸，先尝试用 OpenCV 解码再应用尺寸上限，
         # 避免高分辨率编码图绕过限制继续消耗资源。

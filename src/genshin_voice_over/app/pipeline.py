@@ -7,14 +7,16 @@
 from __future__ import annotations
 
 import logging
+import queue
 import threading
 import time
+from collections import deque
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from genshin_voice_over.app.player import MiniAudioPlayer, WinsoundPlayer
-from genshin_voice_over.app.textproc import TextTracker, resolve_dialogue_text
+from genshin_voice_over.app.textproc import PlayRequest, TextTracker, resolve_dialogue_text
 from genshin_voice_over.app.voice_router import SpeakerVoiceRouter
 from genshin_voice_over.recognition.preprocess import crop_dialogue_band
 
@@ -23,7 +25,7 @@ if TYPE_CHECKING:
     from genshin_voice_over.app.player import AudioPlayer
     from genshin_voice_over.capture import ScreenCapture
     from genshin_voice_over.recognition import TextRecognizer
-    from genshin_voice_over.tts import TextToSpeech
+    from genshin_voice_over.tts import TextToSpeech, TTSResult
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +40,8 @@ _OCR_INSTALL_HINT = {
 }
 _TTS_INSTALL_HINT = {
     "edge": "uv sync --extra tts-online",
+    "kokoro": "uv sync --extra tts-kokoro",
+    "chatterbox": "Set up ~/.genshin-quest-voice-over/chatterbox-venv (see docs/voiceover-expansion/ai-tts-backends.md)",
     "vits": "uv sync --extra tts-offline",
 }
 
@@ -104,7 +108,7 @@ def _build_tts(backend: str, config: AppConfig) -> TextToSpeech:
     """按后端标识构建并初始化 TTS 合成引擎。
 
     Args:
-        backend: TTS 后端标识，"edge" 或 "vits"。
+        backend: TTS 后端标识，"edge"、"kokoro" 或 "vits"。
         config: 应用配置。
 
     Returns:
@@ -113,18 +117,36 @@ def _build_tts(backend: str, config: AppConfig) -> TextToSpeech:
     Raises:
         RuntimeError: 后端无效或初始化失败（依赖缺失）时抛出。
     """
+    from genshin_voice_over.tts import TTSConfig
+
     if backend == "edge":
         from genshin_voice_over.tts import EdgeTTSEngine
 
-        engine = EdgeTTSEngine()
+        engine: TextToSpeech = EdgeTTSEngine()
+        tts_cfg = TTSConfig(voice=config.voice)
+    elif backend == "kokoro":
+        from genshin_voice_over.tts import KokoroTTSEngine
+        from genshin_voice_over.tts.backends.kokoro_engine import get_default_kokoro_model_dir
+
+        engine = KokoroTTSEngine()
+        model_path = config.tts_model_path or str(get_default_kokoro_model_dir())
+        tts_cfg = TTSConfig(voice=config.voice, offline=True, model_path=model_path)
+    elif backend == "chatterbox":
+        from genshin_voice_over.tts import ChatterboxTTSEngine
+        from genshin_voice_over.tts.backends.chatterbox_engine import get_chatterbox_voices_dir
+
+        engine = ChatterboxTTSEngine()
+        voices_dir = config.tts_model_path or str(get_chatterbox_voices_dir())
+        tts_cfg = TTSConfig(voice=config.voice, offline=True, model_path=voices_dir)
     elif backend == "vits":
         from genshin_voice_over.tts import VITSEngine
 
         engine = VITSEngine()
+        tts_cfg = config.to_tts_config()
     else:
         raise RuntimeError(f"Unknown TTS backend: {backend}")
 
-    engine.initialize(config.to_tts_config())
+    engine.initialize(tts_cfg)
     logger.info("TTS backend initialized: %s", backend)
     return engine
 
@@ -150,11 +172,217 @@ def _try_init_primary_and_fallback(
     for backend in (primary, fallback):
         try:
             return build_fn(backend)
-        except (RuntimeError, ImportError, ConnectionError) as exc:
+        except (RuntimeError, ImportError, ConnectionError, FileNotFoundError) as exc:
             logger.warning("Failed to init %s backend '%s': %s", label, backend, exc)
     raise RuntimeError(
         f"Failed to initialize {label}. Please install the required dependency: {hint_map.get(primary, '')}"
     )
+
+
+class _SpeechDispatcher:
+    """Two-stage asynchronous, interruptible speech synthesizer + player pipeline.
+
+    Separates TTS synthesis (``speech-synthesizer`` thread) from audio playback
+    (``speech-player`` thread):
+    - Chunk 1 of a new sentence starts playing as soon as it finishes synthesizing.
+    - While Sentence 1 is playing on the speakers, Sentence 2 (a ``delta`` follow-up
+      from sentence-ahead streaming) is **pre-synthesized in the background** so it
+      begins immediately after Sentence 1 finishes with zero dead-air gap.
+    - Submitting a new ``full`` dialogue interrupts active playback immediately and
+      discards any stale queued text or pre-rendered audio.
+    """
+
+    def __init__(
+        self,
+        tts: TextToSpeech,
+        player: AudioPlayer,
+        voice_router: SpeakerVoiceRouter | None,
+    ) -> None:
+        self._tts = tts
+        self._player = player
+        self._voice_router = voice_router
+        self._cond = threading.Condition()
+        self._text_queue: deque[tuple[PlayRequest, Any, int]] = deque()
+        self._play_queue: deque[tuple[int, queue.Queue[TTSResult | None]]] = deque()
+        self._active_chunk_q: queue.Queue[TTSResult | None] | None = None
+        self._generation = 0
+        self._stopped = False
+        self._synth_thread = threading.Thread(target=self._synth_loop, name="speech-synthesizer", daemon=True)
+        self._play_thread = threading.Thread(target=self._play_loop, name="speech-player", daemon=True)
+        self._synth_thread.start()
+        self._play_thread.start()
+
+    def _drain_play_queues_locked(self) -> None:
+        """Unblock any pending/active playback iterators (caller must hold ``self._cond``)."""
+        while self._play_queue:
+            _, chunk_q = self._play_queue.popleft()
+            chunk_q.put(None)
+        if self._active_chunk_q is not None:
+            self._active_chunk_q.put(None)
+
+    def submit(self, request: PlayRequest, frame: Any = None) -> None:
+        """Queue a dialogue request for synthesis and playback.
+
+        - ``full`` requests interrupt active playback immediately and replace any stale lines.
+        - ``delta`` requests pre-synthesize in the background and play seamlessly behind the active line.
+        """
+        if request.kind == "full":
+            with self._cond:
+                if self._stopped:
+                    return
+                self._generation += 1
+                gen = self._generation
+                self._text_queue.clear()
+                self._drain_play_queues_locked()
+            # Interrupt old playback BEFORE enqueueing the new full line so the interrupt
+            # cannot race with and cancel the new line's own play_stream() call.
+            self._player.interrupt()
+            with self._cond:
+                if self._stopped or self._generation != gen:
+                    return
+                self._text_queue.append((request, frame, gen))
+                self._cond.notify_all()
+            return
+
+        with self._cond:
+            if self._stopped:
+                return
+            self._text_queue.append((request, frame, self._generation))
+            self._cond.notify_all()
+
+    def stop(self) -> None:
+        """Cancel active playback and shut down both worker threads."""
+        with self._cond:
+            self._stopped = True
+            self._generation += 1
+            self._text_queue.clear()
+            self._drain_play_queues_locked()
+            self._cond.notify_all()
+        self._player.interrupt()
+        for thread in (self._synth_thread, self._play_thread):
+            if thread.is_alive():
+                thread.join(timeout=2.0)
+
+    def _is_superseded(self, generation: int) -> bool:
+        with self._cond:
+            return self._stopped or self._generation != generation
+
+    def _synth_loop(self) -> None:
+        while True:
+            with self._cond:
+                while not self._text_queue and not self._stopped:
+                    self._cond.wait()
+                if self._stopped:
+                    return
+                request, frame, generation = self._text_queue.popleft()
+            if self._is_superseded(generation):
+                continue
+            try:
+                self._synthesize_into_queue(request, generation, frame=frame)
+            except Exception as exc:  # noqa: BLE001 - isolate single-line synthesis failures
+                logger.warning("Speech synthesis error: %s", exc)
+
+    def _synthesize_into_queue(self, request: PlayRequest, generation: int, *, frame: Any = None) -> None:
+        voice = (
+            self._voice_router.resolve(
+                request.speaker,
+                title=request.speaker_title,
+                dialogue=request.text,
+                frame=frame,
+            ).voice
+            if self._voice_router is not None
+            else None
+        )
+        if self._is_superseded(generation):
+            return
+        logger.info(
+            "New dialogue [%s] speaker=%s voice=%s: %s",
+            request.kind,
+            request.speaker or "-",
+            voice or "default",
+            request.text,
+        )
+
+        chunk_q: queue.Queue[TTSResult | None] = queue.Queue()
+        with self._cond:
+            if self._stopped or self._generation != generation:
+                return
+            self._play_queue.append((generation, chunk_q))
+            self._cond.notify_all()
+
+        try:
+            if self._tts.supports_streaming:
+                try:
+                    synth_start = time.perf_counter()
+                    logged_first = False
+                    for chunk in self._tts.synthesize_stream(request.text, voice):
+                        if self._is_superseded(generation):
+                            return
+                        if not logged_first:
+                            elapsed = (time.perf_counter() - synth_start) * 1000
+                            logger.debug("Step [tts-stream] took %.1f ms", elapsed)
+                            logged_first = True
+                        chunk_q.put(chunk)
+                    return
+                except (RuntimeError, ValueError) as exc:
+                    if self._is_superseded(generation):
+                        return
+                    logger.warning("Streaming synthesis failed, fallback to one-shot: %s", exc)
+
+            if self._is_superseded(generation):
+                return
+            step_start = time.perf_counter()
+            tts_result = self._tts.synthesize(request.text, voice)
+            tts_elapsed = (time.perf_counter() - step_start) * 1000
+            logger.debug("TTS result: %s", tts_result)
+            logger.debug("Step [tts] took %.1f ms", tts_elapsed)
+            if not self._is_superseded(generation):
+                chunk_q.put(tts_result)
+        finally:
+            chunk_q.put(None)
+
+    def _play_loop(self) -> None:
+        while True:
+            with self._cond:
+                while not self._play_queue and not self._stopped:
+                    self._cond.wait()
+                if self._stopped:
+                    return
+                generation, chunk_q = self._play_queue.popleft()
+                self._active_chunk_q = chunk_q
+            try:
+                if self._is_superseded(generation):
+                    continue
+                self._play_chunk_queue(generation, chunk_q)
+            except Exception as exc:  # noqa: BLE001 - isolate single-line playback failures
+                if not self._is_superseded(generation):
+                    logger.warning("Speech playback error: %s", exc)
+            finally:
+                with self._cond:
+                    if self._active_chunk_q is chunk_q:
+                        self._active_chunk_q = None
+
+    def _play_chunk_queue(self, generation: int, chunk_q: queue.Queue[TTSResult | None]) -> None:
+        def _iter_chunks() -> Any:
+            while True:
+                chunk = chunk_q.get()
+                if chunk is None or self._is_superseded(generation):
+                    break
+                yield chunk
+
+        play_start = time.perf_counter()
+        if self._player.supports_streaming:
+            self._player.play_stream(_iter_chunks())
+            play_elapsed = (time.perf_counter() - play_start) * 1000
+            logger.debug("Step [play-stream] took %.1f ms", play_elapsed)
+            return
+
+        for chunk in _iter_chunks():
+            if self._is_superseded(generation):
+                break
+            self._player.play(chunk)
+        play_elapsed = (time.perf_counter() - play_start) * 1000
+        logger.debug("Step [play] took %.1f ms", play_elapsed)
 
 
 class VoiceOverApp:
@@ -177,13 +405,18 @@ class VoiceOverApp:
         self._recognizer: TextRecognizer | None = None
         self._tts: TextToSpeech | None = None
         self._player: AudioPlayer | None = None
-        self._tracker = TextTracker()
+        self._tracker = TextTracker(debounce_ms=config.debounce_ms)
         # 按说话人分配音色的路由器；需等 TTS 初始化后取其可用音色清单才创建
         self._voice_router: SpeakerVoiceRouter | None = None
+        self._dispatcher: _SpeechDispatcher | None = None
         self._stop_event = threading.Event()
         self._initialized = False
         # 上一次送入比对的对白带降采样副本，用于帧变化门控；None 表示尚无缓存（首帧）
         self._last_frame: np.ndarray | None = None
+        # Consecutive dialogue=0 frames before resetting TextTracker (prevents 1-frame particle blinks
+        # from wiping _last_text and replaying the exact same paragraph from the beginning).
+        self._empty_dialogue_streak: int = 0
+        self._empty_frames_before_reset: int = 3
 
     def start(self) -> int:
         """初始化引擎并进入捕获主循环。
@@ -204,10 +437,15 @@ class VoiceOverApp:
     def stop(self) -> None:
         """置停止标志，通知主循环退出并释放资源。"""
         self._stop_event.set()
+        if self._player is not None:
+            self._player.interrupt()
         logger.info("Stop signal received.")
 
     def release(self) -> None:
         """按顺序释放所有引擎与播放器资源。"""
+        if self._dispatcher is not None:
+            self._dispatcher.stop()
+            self._dispatcher = None
         if self._capture is not None:
             self._capture.release()
         if self._recognizer is not None:
@@ -243,10 +481,11 @@ class VoiceOverApp:
                 _OCR_INSTALL_HINT,
                 "OCR",
             )
+            tts_fallback = "kokoro" if self._config.tts_backend in ("edge", "chatterbox") else "edge"
             self._tts = _try_init_primary_and_fallback(
                 lambda b: _build_tts(b, self._config),
                 self._config.tts_backend,
-                "vits" if self._config.tts_backend == "edge" else "edge",
+                tts_fallback,
                 _TTS_INSTALL_HINT,
                 "TTS",
             )
@@ -274,7 +513,11 @@ class VoiceOverApp:
                 self._config.voice,
                 tts.available_voices,
                 enabled=self._config.speaker_voice,
+                backend=self._config.tts_backend,
+                vision_casting=self._config.vision_casting,
             )
+            if self._player is not None:
+                self._dispatcher = _SpeechDispatcher(tts, self._player, self._voice_router)
 
         self._initialized = True
         # 输出当前优化工作模式：手动选区时自动停用带裁剪与带级门控，
@@ -380,6 +623,9 @@ class VoiceOverApp:
         candidate_frame = band[::step, ::step].copy()
         if self._frame_skipped(candidate_frame):
             logger.debug("Dialogue band unchanged, skip OCR.")
+            flushed = self._tracker.flush()
+            if flushed is not None and self._dispatcher is not None:
+                self._dispatcher.submit(flushed, frame=result.image)
             return
 
         step_start = time.perf_counter()
@@ -396,71 +642,45 @@ class VoiceOverApp:
         # 门控未运行（缺 OpenCV / 非 ndarray 输入）时才沿用全帧文本兜底。
         dialogue_text = resolve_dialogue_text(recognition.roi_text, recognition.text, recognition.dialogue_gated)
         if recognition.dialogue_gated and not dialogue_text:
-            # 门控权威判定本帧无对白时必须清空累积文本：should_play("") 会直接返回
-            # 而不更新 _last_text，累积文本会一直留着上一句。不清空的话，NPC 重复
-            # 同一句会命中「文本未变化」而被静默跳过，新句若以前句为前缀则只会
-            # 读出增量后缀——两者都是用户听不到的漏读。
-            # 代价是打字机过程中若某帧 OCR 瞬断，下一帧会整句重读；漏读比重复严重，
-            # 且帧门控已保证文本稳定期间不触发 OCR，瞬断概率低。
-            self._tracker.reset()
-            logger.debug("Dialogue gate found no dialogue; text tracker state cleared.")
-        elif not dialogue_text and recognition.text:
-            logger.debug(
-                "Dialogue gate found no dialogue while %d text boxes exist; speech suppressed.",
-                len(recognition.boxes),
-            )
+            if recognition.speaker:
+                # Speaker nameplate is still visible (e.g. bright character cape/particles
+                # briefly washed out subtitle contrast): keep tracker state intact!
+                self._empty_dialogue_streak = 0
+                logger.debug(
+                    "Dialogue gate found no dialogue while speaker '%s' is still visible; keeping tracker state.",
+                    recognition.speaker,
+                )
+            else:
+                self._empty_dialogue_streak += 1
+                if self._empty_dialogue_streak >= self._empty_frames_before_reset:
+                    # Only clear tracker state after several consecutive empty frames (~0.5s)
+                    # with no speaker nameplate, so particle flickers never cause phantom replays.
+                    self._tracker.reset()
+                    logger.debug(
+                        "Dialogue gate found no dialogue for %d consecutive frames; text tracker state cleared.",
+                        self._empty_dialogue_streak,
+                    )
+        else:
+            if dialogue_text:
+                self._empty_dialogue_streak = 0
+            if not dialogue_text and recognition.text:
+                logger.debug(
+                    "Dialogue gate found no dialogue while %d text boxes exist; speech suppressed.",
+                    len(recognition.boxes),
+                )
 
         step_start = time.perf_counter()
         # 说话人只旁路传递：朗读内容始终是 request.text，speaker 不进入 TTS
-        request = self._tracker.should_play(dialogue_text, recognition.speaker)
+        request = self._tracker.should_play(
+            dialogue_text,
+            recognition.speaker,
+            speaker_title=recognition.speaker_title,
+        )
         track_elapsed = (time.perf_counter() - step_start) * 1000
         logger.debug("Step [track] took %.1f ms", track_elapsed)
         if request is None:
             logger.debug("No new dialogue, skip.")
             return
 
-        # 按说话人解析音色；无说话人或功能关闭时得到 None，交由引擎沿用配置的默认音色。
-        # 朗读内容始终是 request.text，音色只影响发声。
-        voice = self._voice_router.resolve(request.speaker).voice if self._voice_router is not None else None
-        logger.info(
-            "New dialogue [%s] speaker=%s voice=%s: %s",
-            request.kind,
-            request.speaker or "-",
-            voice or "default",
-            request.text,
-        )
-
-        # 优先流式：TTS 与播放器均支持流式时，边合成边播放以降低感知延迟
-        if self._tts.supports_streaming and self._player.supports_streaming:
-            try:
-                # synthesize_stream 返回惰性迭代器，需在消费首个 chunk 时计时才反映真实合成耗时
-                synth_start = time.perf_counter()
-                chunks = self._tts.synthesize_stream(request.text, voice)
-
-                def _timed_chunks() -> Any:
-                    logged = False
-                    for chunk in chunks:
-                        if not logged:
-                            elapsed = (time.perf_counter() - synth_start) * 1000
-                            logger.debug("Step [tts-stream] took %.1f ms", elapsed)
-                            logged = True
-                        yield chunk
-
-                play_start = time.perf_counter()
-                self._player.play_stream(_timed_chunks())
-                play_elapsed = (time.perf_counter() - play_start) * 1000
-                logger.debug("Step [play-stream] took %.1f ms", play_elapsed)
-                return
-            except (RuntimeError, ValueError) as exc:
-                logger.warning("Streaming playback failed, fallback to one-shot: %s", exc)
-
-        # 降级：一次性合成 + 阻塞播放；重置计时，避免包含已失败的流式尝试耗时
-        step_start = time.perf_counter()
-        tts_result = self._tts.synthesize(request.text, voice)
-        tts_elapsed = (time.perf_counter() - step_start) * 1000
-        logger.debug("TTS result: %s", tts_result)
-        logger.debug("Step [tts] took %.1f ms", tts_elapsed)
-        step_start = time.perf_counter()
-        self._player.play(tts_result)
-        play_elapsed = (time.perf_counter() - step_start) * 1000
-        logger.debug("Step [play] took %.1f ms", play_elapsed)
+        if self._dispatcher is not None:
+            self._dispatcher.submit(request, frame=result.image)

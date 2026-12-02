@@ -1,6 +1,6 @@
 [project]
 name = "genshin-quest-voice-over"
-version = "0.3.0"
+version = "0.4.0"
 description = "Real-time voice-over for unvoiced Genshin Impact quests: screen capture → OCR → TTS"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -36,6 +36,7 @@ dependencies = [
     # Web 服务（FastAPI + SSE）
     "fastapi>=0.115.0",
     "python-multipart>=0.0.30",
+    "gender-guesser>=0.4.0",
 ]
 
 [project.urls]
@@ -90,6 +91,10 @@ ocr-rapid-gpu = [
 # TTS 在线默认：Edge TTS
 tts-online = [
     "edge-tts>=6.1.0",
+]
+# TTS 本地神经语音：Kokoro-82M（ONNX Runtime，免费离线）
+tts-kokoro = [
+    "kokoro-onnx>=0.6.1",
 ]
 # TTS 离线备选：VITS（仅骨架，需额外模型与推理依赖）
 tts-offline = []

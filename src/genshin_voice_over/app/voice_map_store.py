@@ -33,8 +33,10 @@ logger = logging.getLogger(__name__)
 # 音色映射文件名（位于应用本地数据目录下），与 config.json 相互独立
 VOICE_MAP_FILE_NAME = "voice-map.json"
 
-# 映射结构版本号：结构不兼容变更时递增，读取到更高版本的文件会整体忽略
-VOICE_MAP_VERSION = 1
+# 映射结构版本号：v2 按 TTS 后端分组存放映射，同时向下兼容读取 v1（自动迁入 "edge"）
+VOICE_MAP_VERSION = 2
+
+DEFAULT_VOICE_MAP_BACKEND = "edge"
 
 # 写盘时的临时文件命名模板：形如 voice-map.json.<pid>.<token>.tmp。
 # 带上进程 PID 是为了让每个进程只操作自己的临时文件——CLI 与 GUI 可能同时
@@ -55,15 +57,25 @@ def get_voice_map_path() -> Path:
     return get_app_dir() / VOICE_MAP_FILE_NAME
 
 
-def load_voice_map() -> dict[str, str] | None:
-    """读取音色映射表内容。
+def _sanitize_mapping(raw_mapping: Any) -> dict[str, str]:
+    """Filter a raw mapping dict down to non-empty string key/value pairs."""
+    if not isinstance(raw_mapping, dict):
+        return {}
+    return {
+        speaker: voice
+        for speaker, voice in raw_mapping.items()
+        if isinstance(speaker, str) and isinstance(voice, str) and speaker and voice
+    }
 
-    文件不存在时按首次运行处理；内容无法解析、顶层不是对象、结构版本高于
-    当前程序支持的范围，或 mapping 字段非法时，一律返回 None 由调用方从空表
-    开始。逐项过滤非字符串键值，避免手工改坏的文件污染内存映射。
+
+def load_all_voice_maps() -> dict[str, dict[str, str]] | None:
+    """Read all per-backend speaker→voice mappings from ``voice-map.json``.
+
+    Supports both v2 (``{"version": 2, "backends": {"edge": {...}}}``) and legacy
+    v1 (``{"version": 1, "mapping": {...}}`` migrated into ``"edge"``).
 
     Returns:
-        说话人到音色的映射；文件不存在或内容不可用时返回 None。
+        Dict of ``backend -> {speaker: voice}``, or None when missing/unreadable.
     """
     path = get_voice_map_path()
     try:
@@ -90,36 +102,62 @@ def load_voice_map() -> dict[str, str] | None:
         logger.warning("Voice map file version %r unsupported (max %d), starting empty.", version, VOICE_MAP_VERSION)
         return None
 
-    raw_mapping = data.get("mapping")
-    if not isinstance(raw_mapping, dict):
-        logger.warning("Voice map 'mapping' is not an object, starting empty.")
+    if version == 1:
+        raw_mapping = data.get("mapping")
+        if not isinstance(raw_mapping, dict):
+            logger.warning("Voice map 'mapping' is not an object, starting empty.")
+            return None
+        mapping = _sanitize_mapping(raw_mapping)
+        logger.info("Loaded legacy v1 voice map with %d entries from %s", len(mapping), path)
+        return {DEFAULT_VOICE_MAP_BACKEND: mapping}
+
+    raw_backends = data.get("backends")
+    if not isinstance(raw_backends, dict):
+        logger.warning("Voice map 'backends' is not an object, starting empty.")
         return None
 
-    mapping: dict[str, str] = {}
-    for speaker, voice in raw_mapping.items():
-        if isinstance(speaker, str) and isinstance(voice, str) and speaker and voice:
-            mapping[speaker] = voice
+    backends: dict[str, dict[str, str]] = {}
+    for backend_name, raw_mapping in raw_backends.items():
+        if isinstance(backend_name, str) and backend_name and isinstance(raw_mapping, dict):
+            backends[backend_name] = _sanitize_mapping(raw_mapping)
 
-    logger.info("Loaded voice map with %d entries from %s", len(mapping), path)
-    return mapping
+    total = sum(len(m) for m in backends.values())
+    logger.info("Loaded voice map (%d backends, %d entries) from %s", len(backends), total, path)
+    return backends
 
 
-def save_voice_map(mapping: dict[str, str]) -> bool:
-    """将音色映射表写入映射文件。
-
-    先写入同目录临时文件再原子替换，避免写盘被打断后留下半截 JSON；
-    临时文件名带进程 PID，并发保存时各进程互不干扰；目录不存在时自动创建。
-    写入失败仅记录告警，不影响调用方流程——只读文件系统下内存映射仍然有效。
+def load_voice_map(backend: str = DEFAULT_VOICE_MAP_BACKEND) -> dict[str, str] | None:
+    """Read the speaker→voice mapping for a specific TTS backend.
 
     Args:
-        mapping: 待持久化的说话人到音色的映射。
+        backend: TTS backend key (e.g. ``"edge"``, ``"kokoro"``).
 
     Returns:
-        True 表示写入成功；False 表示写入失败（详见 warning 日志）。
+        Speaker-to-voice mapping for that backend, or None if the file is absent/invalid.
+    """
+    all_maps = load_all_voice_maps()
+    if all_maps is None:
+        return None
+    return dict(all_maps.get(backend, {}))
+
+
+def save_voice_map(mapping: dict[str, str], backend: str = DEFAULT_VOICE_MAP_BACKEND) -> bool:
+    """Persist the speaker→voice mapping for a specific TTS backend atomically.
+
+    Preserves saved mappings for all other backends in the v2 file.
+
+    Args:
+        mapping: Speaker-to-voice mapping for ``backend``.
+        backend: TTS backend key (e.g. ``"edge"``, ``"kokoro"``).
+
+    Returns:
+        True on success, False on failure (logged as warning).
     """
     path = get_voice_map_path()
     temp_path = path.with_name(_TEMP_NAME_TEMPLATE.format(name=path.name, pid=os.getpid(), token=uuid.uuid4().hex))
-    payload: dict[str, Any] = {"version": VOICE_MAP_VERSION, "mapping": mapping}
+    existing = load_all_voice_maps() or {}
+    existing[backend] = dict(mapping)
+    payload: dict[str, Any] = {"version": VOICE_MAP_VERSION, "backends": existing}
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         temp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -133,5 +171,5 @@ def save_voice_map(mapping: dict[str, str]) -> bool:
             logger.debug("Failed to remove temp voice map file.")
         return False
 
-    logger.debug("Saved voice map with %d entries to %s", len(mapping), path)
+    logger.debug("Saved voice map for backend '%s' with %d entries to %s", backend, len(mapping), path)
     return True

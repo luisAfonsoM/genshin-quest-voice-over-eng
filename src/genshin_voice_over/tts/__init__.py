@@ -4,11 +4,13 @@
 以及对应的具体引擎实现。
 """
 
-from genshin_voice_over.tts.backends import EdgeTTSEngine, VITSEngine
+from genshin_voice_over.tts.backends import ChatterboxTTSEngine, EdgeTTSEngine, KokoroTTSEngine, VITSEngine
 from genshin_voice_over.tts.base import TextToSpeech, TTSConfig, TTSResult
 
 __all__ = [
+    "ChatterboxTTSEngine",
     "EdgeTTSEngine",
+    "KokoroTTSEngine",
     "TextToSpeech",
     "TTSConfig",
     "TTSResult",

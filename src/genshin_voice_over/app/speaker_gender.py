@@ -24,8 +24,11 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import re
+import uuid
 from enum import Enum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from genshin_voice_over.common import get_app_dir
 
@@ -47,6 +50,8 @@ GENDER_FILE_NAME = "speaker-genders.json"
 
 # 覆盖文件结构版本号
 GENDER_FILE_VERSION = 1
+
+_TEMP_NAME_TEMPLATE = "{name}.{pid}.{token}.tmp"
 
 # ---------------------------------------------------------------------------
 # 内置对照表：主要角色与高频 NPC 的性别
@@ -144,10 +149,157 @@ _MALE_NAMES: tuple[str, ...] = (
     "空",
 )
 
+# English curated Genshin Impact characters and recurring NPCs (matched case-insensitively)
+_FEMALE_NAMES_EN: tuple[str, ...] = (
+    "Paimon",
+    "Katheryne",
+    "Lumine",
+    "Jean",
+    "Barbara",
+    "Amber",
+    "Lisa",
+    "Mona",
+    "Eula",
+    "Fischl",
+    "Noelle",
+    "Sucrose",
+    "Rosaria",
+    "Klee",
+    "Diona",
+    "Signora",
+    "Ningguang",
+    "Keqing",
+    "Beidou",
+    "Ganyu",
+    "Hu Tao",
+    "Xiangling",
+    "Shenhe",
+    "Yun Jin",
+    "Xianyun",
+    "Yelan",
+    "Yanfei",
+    "Yaoyao",
+    "Qiqi",
+    "Xinyan",
+    "Yae Miko",
+    "Raiden Shogun",
+    "Ei",
+    "Sangonomiya Kokomi",
+    "Kokomi",
+    "Kujou Sara",
+    "Sayu",
+    "Yoimiya",
+    "Kamisato Ayaka",
+    "Ayaka",
+    "Kuki Shinobu",
+    "Kirara",
+    "Nahida",
+    "Nilou",
+    "Faruzan",
+    "Dehya",
+    "Candace",
+    "Collei",
+    "Layla",
+    "Dori",
+    "Furina",
+    "Charlotte",
+    "Navia",
+    "Chiori",
+    "Clorinde",
+    "Chevreuse",
+    "Lynette",
+    "Sigewinne",
+    "Emilie",
+    "Arlecchino",
+    "Mualani",
+    "Xilonen",
+    "Citlali",
+    "Mavuika",
+    "Chasca",
+    "Kachina",
+    "Varesa",
+    "Escoffier",
+    "Skirk",
+    "Ineffa",
+    "Columbina",
+    "Sandrone",
+    "Alice",
+)
+
+_MALE_NAMES_EN: tuple[str, ...] = (
+    "Aether",
+    "Diluc",
+    "Kaeya",
+    "Albedo",
+    "Bennett",
+    "Razor",
+    "Venti",
+    "Dainsleif",
+    "Mika",
+    "Varka",
+    "Zhongli",
+    "Xiao",
+    "Xingqiu",
+    "Chongyun",
+    "Baizhu",
+    "Gaming",
+    "Arataki Itto",
+    "Itto",
+    "Thoma",
+    "Kaedehara Kazuha",
+    "Kazuha",
+    "Gorou",
+    "Kamisato Ayato",
+    "Ayato",
+    "Shikanoin Heizou",
+    "Heizou",
+    "Cyno",
+    "Tighnari",
+    "Alhaitham",
+    "Kaveh",
+    "Wanderer",
+    "Scaramouche",
+    "Sethos",
+    "Neuvillette",
+    "Wriothesley",
+    "Lyney",
+    "Freminet",
+    "Kinich",
+    "Ifa",
+    "Ororon",
+    "Childe",
+    "Tartaglia",
+    "Capitano",
+    "Dottore",
+    "Pantalone",
+    "Pulcinella",
+    "Pierro",
+)
+
 CURATED_GENDERS: dict[str, SpeakerGender] = {
     **dict.fromkeys(_FEMALE_NAMES, SpeakerGender.FEMALE),
     **dict.fromkeys(_MALE_NAMES, SpeakerGender.MALE),
+    **dict.fromkeys(_FEMALE_NAMES_EN, SpeakerGender.FEMALE),
+    **dict.fromkeys(_MALE_NAMES_EN, SpeakerGender.MALE),
 }
+
+_CURATED_GENDERS_LOWER: dict[str, SpeakerGender] = {k.lower(): v for k, v in CURATED_GENDERS.items()}
+
+# Whole-word honorific & title cues checked against speaker name and speaker_title
+_FEMALE_TITLE_RE = re.compile(
+    r"\b(?:lady|madame|madam|miss|ms|mrs|sister|aunt|auntie|granny|grandma|"
+    r"queen|princess|duchess|matriarch|maiden|priestess|witch|mother|girl)\b",
+    re.IGNORECASE,
+)
+_MALE_TITLE_RE = re.compile(
+    r"\b(?:sir|lord|mr|mister|brother|uncle|grandpa|king|prince|duke|"
+    r"father|patriarch|baron|count|master|gentleman|boy)\b",
+    re.IGNORECASE,
+)
+_ASCII_WORD_RE = re.compile(r"[A-Za-z][A-Za-z'\-]*")
+
+_EN_DETECTOR: Any = None
+_EN_DETECTOR_FAILED = False
 
 # ---------------------------------------------------------------------------
 # 名字用字推断：仅用于对照表与覆盖文件都未收录的名字
@@ -234,6 +386,83 @@ def load_gender_overrides() -> dict[str, SpeakerGender]:
     return overrides
 
 
+def save_gender_overrides(overrides: dict[str, SpeakerGender]) -> bool:
+    """Persist user gender overrides atomically to ``speaker-genders.json``.
+
+    Args:
+        overrides: Mapping of speaker name to ``SpeakerGender``.
+
+    Returns:
+        True on success, False on failure (logged as warning).
+    """
+    path = get_gender_file_path()
+    temp_path = path.with_name(_TEMP_NAME_TEMPLATE.format(name=path.name, pid=os.getpid(), token=uuid.uuid4().hex))
+    payload = {
+        "version": GENDER_FILE_VERSION,
+        "genders": {speaker: gender.value for speaker, gender in overrides.items() if speaker},
+    }
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(temp_path, path)
+    except (OSError, TypeError, ValueError) as exc:
+        logger.warning("Failed to save gender overrides to %s: %s", path, exc)
+        try:
+            temp_path.unlink(missing_ok=True)
+        except OSError:
+            logger.debug("Failed to remove temp gender override file.")
+        return False
+
+    logger.debug("Saved %d gender overrides to %s", len(payload["genders"]), path)
+    return True
+
+
+def _get_en_detector() -> Any:
+    """Lazily initialize the offline English first-name gender detector."""
+    global _EN_DETECTOR, _EN_DETECTOR_FAILED  # noqa: PLW0603 - module singleton
+    if _EN_DETECTOR is not None or _EN_DETECTOR_FAILED:
+        return _EN_DETECTOR
+    try:
+        import gender_guesser.detector as gd  # pyrefly: ignore=missing-import
+    except ImportError:
+        _EN_DETECTOR_FAILED = True
+        logger.debug("gender-guesser is not installed; English first-name inference disabled.")
+        return None
+    _EN_DETECTOR = gd.Detector(case_sensitive=False)
+    return _EN_DETECTOR
+
+
+def _infer_from_title_or_honorific(speaker: str, title: str) -> SpeakerGender | None:
+    """Infer gender from English honorifics or NPC titles (e.g. 'Lady ...', 'Sir ...', 'Sister ...')."""
+    combined = f"{speaker} {title}".strip()
+    if not combined:
+        return None
+    has_female = bool(_FEMALE_TITLE_RE.search(combined))
+    has_male = bool(_MALE_TITLE_RE.search(combined))
+    if has_female and not has_male:
+        return SpeakerGender.FEMALE
+    if has_male and not has_female:
+        return SpeakerGender.MALE
+    return None
+
+
+def _infer_from_english_name(name: str) -> SpeakerGender | None:
+    """Infer gender from an English/Latin first name using ``gender-guesser``."""
+    tokens = _ASCII_WORD_RE.findall(name)
+    if not tokens:
+        return None
+    detector = _get_en_detector()
+    if detector is None:
+        return None
+    for token in tokens[:2]:
+        verdict = detector.get_gender(token)
+        if verdict in ("female", "mostly_female"):
+            return SpeakerGender.FEMALE
+        if verdict in ("male", "mostly_male"):
+            return SpeakerGender.MALE
+    return None
+
+
 def _infer_from_chars(name: str) -> SpeakerGender | None:
     """按名字用字推断性别。
 
@@ -255,31 +484,54 @@ def _infer_from_chars(name: str) -> SpeakerGender | None:
 def infer_gender(
     speaker: str,
     overrides: dict[str, SpeakerGender] | None = None,
+    *,
+    title: str = "",
 ) -> SpeakerGender | None:
-    """按说话人名字推断性别。
+    """Infer speaker gender across layered sources.
 
-    依次尝试用户覆盖文件、内置对照表、名字用字推断，三层都未命中返回 None。
+    Priority order:
+    1. User overrides (``speaker-genders.json``)
+    2. Curated Genshin Impact EN/ZH roster (case-insensitive)
+    3. Honorific / NPC title cues (``speaker`` and ``title``)
+    4. Offline English first-name classifier (``gender-guesser``) and CJK character heuristics
 
     Args:
-        speaker: 说话人名字，可含「」等符号（会先剥离包裹符号再匹配）。
-        overrides: 用户覆盖表；None 时跳过该层。
+        speaker: Speaker name extracted by OCR (may include wrapping brackets).
+        overrides: Optional user override map.
+        title: Optional NPC title extracted below the speaker name.
 
     Returns:
-        推断出的性别；无法判断时返回 None。
+        Inferred ``SpeakerGender``, or None when unknown/ambiguous.
     """
     if not speaker:
         return None
 
     # 画面中的名字常带「」等成对包裹符号，剥离后再匹配对照表
-    name = speaker.strip("「」『』（）《》【】“”")
+    name = speaker.strip("「」『』（）《》【】“”\"' ")
+    if not name:
+        return None
+    name_lower = name.lower()
 
     if overrides:
         override = overrides.get(name) or overrides.get(speaker)
+        if override is None:
+            for key, value in overrides.items():
+                if key.lower() == name_lower:
+                    override = value
+                    break
         if override is not None:
             return override
 
-    curated = CURATED_GENDERS.get(name) or CURATED_GENDERS.get(speaker)
+    curated = _CURATED_GENDERS_LOWER.get(name_lower) or _CURATED_GENDERS_LOWER.get(speaker.lower())
     if curated is not None:
         return curated
+
+    by_title = _infer_from_title_or_honorific(name, title)
+    if by_title is not None:
+        return by_title
+
+    by_en = _infer_from_english_name(name)
+    if by_en is not None:
+        return by_en
 
     return _infer_from_chars(name)

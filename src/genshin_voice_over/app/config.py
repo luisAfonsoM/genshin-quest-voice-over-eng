@@ -21,6 +21,7 @@ DEFAULT_FPS = 4
 DEFAULT_LANGUAGE = "ch"
 DEFAULT_VOICE = "zh-CN-XiaoxiaoNeural"
 DEFAULT_FRAME_SIMILARITY_STEP = 4
+DEFAULT_DEBOUNCE_MS = 220
 
 logger = logging.getLogger(__name__)
 
@@ -249,6 +250,8 @@ class AppConfig:
     full_frame: bool = False
     text_direction: bool = False
     speaker_voice: bool = True
+    vision_casting: bool = True
+    debounce_ms: int = DEFAULT_DEBOUNCE_MS
 
     def to_dict(self) -> dict[str, Any]:
         """序列化为可写入 JSON 的字典。
@@ -282,6 +285,8 @@ class AppConfig:
             "full_frame": self.full_frame,
             "text_direction": self.text_direction,
             "speaker_voice": self.speaker_voice,
+            "vision_casting": self.vision_casting,
+            "debounce_ms": self.debounce_ms,
         }
 
     @classmethod
@@ -315,6 +320,8 @@ class AppConfig:
             full_frame=_read_bool(data, "full_frame", defaults.full_frame),
             text_direction=_read_bool(data, "text_direction", defaults.text_direction),
             speaker_voice=_read_bool(data, "speaker_voice", defaults.speaker_voice),
+            vision_casting=_read_bool(data, "vision_casting", defaults.vision_casting),
+            debounce_ms=_read_int(data, "debounce_ms", defaults.debounce_ms),
         )
 
     @staticmethod
@@ -370,7 +377,7 @@ class AppConfig:
         """转换为 TTS 合成配置。
 
         Returns:
-            TTSConfig 对象；当 tts_backend="vits" 时返回离线配置（offline=True 与 model_path）。
+            TTSConfig 对象；当 tts_backend="vits" 或 "kokoro" 时返回离线配置。
 
         Raises:
             ValueError: vits 后端未指定 tts_model_path 时抛出。
@@ -379,6 +386,16 @@ class AppConfig:
             if not self.tts_model_path:
                 raise ValueError("--tts-model-path is required when using vits backend.")
             return TTSConfig(voice=self.voice, offline=True, model_path=self.tts_model_path)
+        if self.tts_backend == "kokoro":
+            from genshin_voice_over.tts.backends.kokoro_engine import get_default_kokoro_model_dir
+
+            model_path = self.tts_model_path or str(get_default_kokoro_model_dir())
+            return TTSConfig(voice=self.voice, offline=True, model_path=model_path)
+        if self.tts_backend == "chatterbox":
+            from genshin_voice_over.tts.backends.chatterbox_engine import get_chatterbox_voices_dir
+
+            voices_dir = self.tts_model_path or str(get_chatterbox_voices_dir())
+            return TTSConfig(voice=self.voice, offline=True, model_path=voices_dir)
         return TTSConfig(voice=self.voice)
 
 
@@ -424,7 +441,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--capture", choices=["dxcam", "mss"], default=None, help="屏幕捕获后端（默认 dxcam）")
     parser.add_argument("--ocr", choices=["paddle", "rapid"], default=None, help="OCR 识别后端（默认 rapid）")
-    parser.add_argument("--tts", choices=["edge", "vits"], default=None, help="TTS 合成后端（默认 edge）")
+    parser.add_argument(
+        "--tts",
+        choices=["edge", "kokoro", "chatterbox", "vits"],
+        default=None,
+        help="TTS backend (default edge; local CPU: kokoro; local GPU: chatterbox)",
+    )
     parser.add_argument(
         "--region",
         type=_parse_region,
@@ -544,6 +566,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="关闭按说话人切换音色，统一使用 --voice 指定的音色（用于覆盖配置文件中已保存的开启状态）",
     )
     parser.add_argument(
+        "--vision-casting",
+        default=None,
+        action="store_true",
+        dest="vision_casting",
+        help="Use Gemini Vision (when GEMINI_API_KEY is set) once per new NPC to classify gender/age/archetype",
+    )
+    parser.add_argument(
+        "--no-vision-casting",
+        default=None,
+        action="store_false",
+        dest="vision_casting",
+        help="Disable Gemini Vision casting and rely on offline heuristics only",
+    )
+    parser.add_argument(
+        "--debounce-ms",
+        type=int,
+        default=None,
+        help=f"Typewriter stability debounce in ms before speaking (default {DEFAULT_DEBOUNCE_MS}, 0 = disabled)",
+    )
+    parser.add_argument(
         "--reset-config",
         default=False,
         action="store_true",
@@ -602,6 +644,8 @@ def _apply_cli_overrides(base: AppConfig, args: argparse.Namespace) -> AppConfig
         full_frame=base.full_frame if args.full_frame is None else args.full_frame,
         text_direction=base.text_direction if args.text_direction is None else args.text_direction,
         speaker_voice=base.speaker_voice if args.speaker_voice is None else args.speaker_voice,
+        vision_casting=base.vision_casting if args.vision_casting is None else args.vision_casting,
+        debounce_ms=base.debounce_ms if args.debounce_ms is None else args.debounce_ms,
     )
 
 
@@ -623,6 +667,8 @@ def _validate_config(config: AppConfig, parser: argparse.ArgumentParser) -> None
         # 正值表示线程上限，负值表示不限；0 无定义语义（后端不会注入任何
         # 线程参数，会静默回退引擎默认并发），直接拒绝以免误导用户
         parser.error("--ocr-threads must be positive, or negative for unlimited.")
+    if config.debounce_ms < 0:
+        parser.error("--debounce-ms must be >= 0.")
 
 
 def parse_args(argv: list[str] | None = None) -> AppConfig:

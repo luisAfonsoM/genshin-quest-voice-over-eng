@@ -36,8 +36,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 # 引导提示文案
-_DRAG_HELP_TEXT = "按住鼠标左键拖拽框选捕获区域，松开确认；单击选中整块屏幕；按 Esc 取消"
-_SCREEN_HELP_TEXT = "点击要捕获的屏幕（整屏捕获），按 Esc 取消"
+_DRAG_HELP_TEXT = "Drag with left mouse button to select capture region; click for full screen; press Esc to cancel"
+_SCREEN_HELP_TEXT = "Click the monitor to capture (full screen); press Esc to cancel"
 _SELECTION_COLOR = "#00ff00"  # 选中矩形高亮颜色
 # 判定"单击而非拖拽"的位移阈值（像素）：手抖抖动通常不超过 2~3 像素，
 # 超过该阈值才按拖拽框选处理，避免把极小拖拽误判成整屏。
@@ -343,8 +343,8 @@ class _ScreenPicker(_OverlayPicker):
         Returns:
             形如 ``屏幕 1 · 1920x1080 · 主屏`` 的文案。
         """
-        label = f"屏幕 {info.index} · {info.physical.width}x{info.physical.height}"
-        return f"{label} · 主屏" if info.is_primary else label
+        label = f"Screen {info.index} · {info.physical.width}x{info.physical.height}"
+        return f"{label} · Primary" if info.is_primary else label
 
     def _bind(self, overlay: _Overlay) -> None:
         """绑定点击选屏所需的鼠标事件。
