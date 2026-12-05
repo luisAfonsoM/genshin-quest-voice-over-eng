@@ -6,6 +6,33 @@ This fork diverges from upstream [`MorningK/genshin-quest-voice-over`](https://g
 
 ---
 
+## [0.5.0] - 2026-12-05
+
+### Added
+- **Qwen3-TTS 1.7B Local GPU Backend (`tts_backend="qwen"`)** (`scripts/qwen_tts_server.py`, `src/genshin_voice_over/tts/backends/qwen_engine.py`):
+  - Runs inside an isolated Python 3.12 CUDA environment (`~/.genshin-quest-voice-over/qwen-tts-venv`) on `127.0.0.1:8124` using `faster-qwen3-tts` (static KV cache + PyTorch CUDA Graph capture for both talker and 15-step subtalker — **~5× speedup** over eager `qwen-tts` on Windows without Triton).
+  - Delivers **`~300–550 ms` TTFA** idle (`~800–1,000 ms` under 4K Genshin load) at **~0.33× RTF** (~4.5 GB VRAM) with zero playback underruns (8-frame streaming chunks + 1.15 s post-trim Chunk-0 runway buffer).
+  - Reuses the shared 22-voice human NPC pack, `characters/<name>.wav` exact named-character matching, and AI Visual Casting profiles.
+  - **Automatic ICL Voice Cloning**: placing a `<voice>.txt` transcript alongside `<voice>.wav` (e.g. `characters/paimon.txt`) automatically switches that voice from fast x-vector cloning to full In-Context Learning (ICL) mode, with `char/*` clips pre-warmed on sidecar startup.
+  - Wired into CLI (`--tts qwen`), GUI TTS Backend dropdown, and Character Voices Manager live preview.
+- **True BF16 Token-Level Streaming for Chatterbox-Turbo** (`scripts/chatterbox_server.py`, `src/genshin_voice_over/tts/backends/chatterbox_engine.py`):
+  - Runs T3 natively in `bfloat16` on CUDA with a pre-allocated GPU token buffer (eliminating `O(N²)` `torch.cat`, `tqdm`, and PerthNet watermark overhead).
+  - Added `POST /synthesize-stream` with sliding-window S3Gen decoding (`_CHUNK_SCHEDULE = (38, 24, 34, 44)`, 10-token left context, 3-token lookahead, 20 ms squared-cosine crossfade) and per-token cancellation on line skip — cutting Chatterbox TTFA by **~6–10×** (from `3.5–8.6 s` down to `~500–850 ms`) with zero seam clicks or underruns.
+- **Continuous Raw PCM Streaming in `MiniAudioPlayer`** (`src/genshin_voice_over/app/player.py`):
+  - Added `format="pcm"` streaming support via a streaming RIFF/WAVE header fed into `miniaudio.stream_any`, preserving continuous anti-aliased resampler state across every chunk boundary.
+  - Increased `_BUFFER_MAX_CHUNKS` from `64` → `192` (~4.4 s) and added `DEBUG` telemetry on buffer underruns.
+
+### Changed & Fixed
+- **Bounded Fuzzy Speaker-Name Deduplication** (`src/genshin_voice_over/app/voice_router.py`):
+  - Added Levenshtein edit-distance matching (`<= 1` for 5–9 char names, `<= 2` for `>= 10` char names; exact-only for `< 5` chars) against `char/*` clips and saved NPCs — catching glowing-banner OCR typos like `Raimon` → `Paimon` and `OMonsieur Os`/`YMonsieur Os`/`Monsieur O's` → `Monsieur Os` without re-calling Gemini Vision or polluting `voice-map.json`.
+- **Typewriter Tracking & OCR Noise Hardening** (`src/genshin_voice_over/app/textproc.py`, `src/genshin_voice_over/app/config.py`):
+  - Lowered `_SENTENCE_AHEAD_MIN_CHARS` from `55` → `32` and `DEFAULT_DEBOUNCE_MS` from `220` → `160`, while enforcing a `>= 750 ms` floor on incomplete mid-sentence lines.
+  - Added a transient partial-drop guard so a 1-frame line drop of an already-spoken paragraph never wipes `_last_text` or triggers a replay.
+  - Prevented Sentence-Ahead splits before lowercase continuations (fixing inline quoted exclamations like `"..., mwahaha!" nonsense`) and raised post-punctuation extension threshold to `+6` chars (filtering drifting particle speckles like `to0...` → `too.o6`).
+- **Tests**: Added unit & regression tests in `tests/test_qwen_engine.py`, `tests/test_chatterbox_engine.py`, `tests/test_player_interrupt.py`, and `tests/test_textproc.py`.
+
+---
+
 ## [0.4.1] - 2026-12-02
 
 ### Fixed

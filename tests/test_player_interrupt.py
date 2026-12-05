@@ -57,6 +57,22 @@ def test_miniaudio_player_interrupt_unblocks_promptly() -> None:
         player.release()
 
 
+def test_miniaudio_player_streams_raw_pcm_chunks() -> None:
+    pytest.importorskip("miniaudio")
+    player = MiniAudioPlayer()
+    player.initialize()
+    try:
+        # Stream two short 50 ms silent 24 kHz mono signed-16-bit PCM chunks
+        chunk_bytes = b"\x00\x00" * 1200
+        chunks = [
+            TTSResult(audio_data=chunk_bytes, format="pcm", sample_rate=24000, text="Hello", is_final=False),
+            TTSResult(audio_data=chunk_bytes, format="pcm", sample_rate=24000, text="Hello", is_final=True),
+        ]
+        player.play_stream(iter(chunks))
+    finally:
+        player.release()
+
+
 class _FakeTTS(TextToSpeech):
     def __init__(self) -> None:
         self._init = True

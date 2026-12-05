@@ -50,6 +50,37 @@ logger = logging.getLogger(__name__)
 _MAP_LOCK = threading.Lock()
 
 
+def _edit_distance_within(a: str, b: str, max_dist: int) -> bool:
+    """Return True if Levenshtein edit distance between ``a`` and ``b`` is ``<= max_dist``."""
+    if max_dist <= 0:
+        return a == b
+    if abs(len(a) - len(b)) > max_dist:
+        return False
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, start=1):
+        curr = [i]
+        row_min = i
+        for j, cb in enumerate(b, start=1):
+            cost = 0 if ca == cb else 1
+            val = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+            curr.append(val)
+            if val < row_min:
+                row_min = val
+        if row_min > max_dist:
+            return False
+        prev = curr
+    return prev[-1] <= max_dist
+
+
+def _max_fuzzy_speaker_distance(key: str) -> int:
+    """Allowed edit distance for OCR-glitched speaker names (0 for short <5-char names)."""
+    if len(key) < 5:
+        return 0
+    if len(key) < 10:
+        return 1
+    return 2
+
+
 @dataclass(frozen=True)
 class CuratedVoice:
     """内置精选音色条目。
@@ -226,7 +257,7 @@ def curated_voices_for_language(default_voice: str, *, backend: str = DEFAULT_VO
             voices.insert(0, default_voice)
         return voices
 
-    if backend == "chatterbox":
+    if backend in ("chatterbox", "qwen"):
         from genshin_voice_over.tts.backends.chatterbox_engine import (
             DEFAULT_CHATTERBOX_VOICE,
             list_all_local_chatterbox_voices,
@@ -293,7 +324,7 @@ class SpeakerVoiceRouter:
         self._archetypes: dict[str, tuple[VoiceArchetype, ...]] = {
             entry.voice: entry.archetypes for entry in all_curated
         }
-        if backend == "chatterbox":
+        if backend in ("chatterbox", "qwen"):
             from genshin_voice_over.tts.backends.chatterbox_engine import infer_chatterbox_voice_gender
 
             for voice_name in self._pool:
@@ -325,7 +356,7 @@ class SpeakerVoiceRouter:
         backend: str = DEFAULT_VOICE_MAP_BACKEND,
     ) -> dict[str, str]:
         """Extract exact named-character clips (``char/<name>``) into a normalized slug lookup."""
-        if backend != "chatterbox":
+        if backend not in ("chatterbox", "qwen"):
             return {}
         if available_voices is not None:
             raw = [v for v in available_voices if v.startswith("char/")]
@@ -378,7 +409,7 @@ class SpeakerVoiceRouter:
                 )
             return candidates
 
-        if backend == "chatterbox":
+        if backend in ("chatterbox", "qwen"):
             from genshin_voice_over.tts.backends.chatterbox_engine import list_local_chatterbox_voices
 
             source = list(available_voices) if available_voices else list_local_chatterbox_voices()
@@ -469,7 +500,14 @@ class SpeakerVoiceRouter:
 
         # Exact named-character clip (e.g. voices/chatterbox/characters/paimon.wav -> char/paimon)
         # takes priority automatically and skips Gemini Vision casting.
-        exact_voice = self._character_voices.get(normalize_character_slug(speaker))
+        char_slug = normalize_character_slug(speaker)
+        exact_voice = self._character_voices.get(char_slug)
+        if exact_voice is None and char_slug:
+            max_dist = _max_fuzzy_speaker_distance(char_slug)
+            if max_dist > 0:
+                for known_slug, known_voice in self._character_voices.items():
+                    if _edit_distance_within(char_slug, known_slug, max_dist):
+                        return VoiceAssignment(voice=known_voice)
         if exact_voice is not None:
             if self._mapping.get(speaker) != exact_voice:
                 with _MAP_LOCK:
@@ -486,10 +524,20 @@ class SpeakerVoiceRouter:
         if cached is None:
             canon = canonical_speaker_key(speaker)
             if canon:
+                # 1) Exact canonical match (handles dropped spaces / case flicker)
                 for existing_name, existing_voice in self._mapping.items():
                     if canonical_speaker_key(existing_name) == canon:
                         cached = existing_voice
                         break
+                # 2) Bounded fuzzy match (handles 1-char OCR typos like Raimon / OMonsieur Os)
+                if cached is None:
+                    max_dist = _max_fuzzy_speaker_distance(canon)
+                    if max_dist > 0:
+                        for existing_name, existing_voice in self._mapping.items():
+                            existing_canon = canonical_speaker_key(existing_name)
+                            if existing_canon and _edit_distance_within(canon, existing_canon, max_dist):
+                                cached = existing_voice
+                                break
         if cached is not None:
             return VoiceAssignment(voice=cached)
 

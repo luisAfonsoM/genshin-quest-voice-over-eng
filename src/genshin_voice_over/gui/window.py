@@ -316,7 +316,7 @@ class MainWindow:
         self._tts_var = ctk.StringVar(value="edge")
         tts = ctk.CTkOptionMenu(
             body,
-            values=["edge", "kokoro", "chatterbox", "vits"],
+            values=["edge", "kokoro", "chatterbox", "qwen", "vits"],
             variable=self._tts_var,
             width=116,
             command=self._on_tts_backend_change,
@@ -987,8 +987,8 @@ class MainWindow:
 
         backend = self._tts_var.get()
         is_kokoro = backend == "kokoro"
-        is_chatterbox = backend == "chatterbox"
-        model_enabled = backend in ("vits", "kokoro", "chatterbox")
+        is_voice_clone = backend in ("chatterbox", "qwen")
+        model_enabled = backend in ("vits", "kokoro", "chatterbox", "qwen")
         state = "normal" if model_enabled else "disabled"
         self._model_path_entry.configure(state=state)
         self._browse_btn.configure(state=state)
@@ -996,7 +996,7 @@ class MainWindow:
 
         if is_kokoro:
             presets = _KOKORO_VOICE_PRESETS
-        elif is_chatterbox:
+        elif is_voice_clone:
             presets = list_local_chatterbox_voices() or [DEFAULT_CHATTERBOX_VOICE]
         else:
             presets = _VOICE_PRESETS
@@ -1007,7 +1007,7 @@ class MainWindow:
             current_voice = self._voice_var.get().strip()
             if is_kokoro and current_voice not in _KOKORO_VOICE_PRESETS:
                 self._voice_var.set("af_heart")
-            elif is_chatterbox and current_voice not in presets:
+            elif is_voice_clone and current_voice not in presets:
                 self._voice_var.set(DEFAULT_CHATTERBOX_VOICE if DEFAULT_CHATTERBOX_VOICE in presets else presets[0])
             elif backend == "edge" and ("-" not in current_voice or not current_voice):
                 self._voice_var.set("en-US-JennyNeural")

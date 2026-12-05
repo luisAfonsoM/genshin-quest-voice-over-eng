@@ -12,6 +12,7 @@ import itertools
 import logging
 import os
 import queue
+import struct
 import tempfile
 import threading
 import time
@@ -27,6 +28,30 @@ if TYPE_CHECKING:
     from genshin_voice_over.tts import TTSResult
 
 logger = logging.getLogger(__name__)
+
+_STREAMING_WAV_DATA_SIZE = 0x7FFFF000
+
+
+def _build_streaming_wav_header(sample_rate: int, nchannels: int = 1, sample_width: int = 2) -> bytes:
+    """Build a 44-byte RIFF/WAVE header for an unbounded signed-16-bit PCM byte stream."""
+    byte_rate = sample_rate * nchannels * sample_width
+    block_align = nchannels * sample_width
+    return struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        _STREAMING_WAV_DATA_SIZE + 36,
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,  # PCM
+        nchannels,
+        sample_rate,
+        byte_rate,
+        block_align,
+        sample_width * 8,
+        b"data",
+        _STREAMING_WAV_DATA_SIZE,
+    )
 
 
 def _decode_to_wav(audio_data: bytes, sample_rate: int = 44100, channels: int = 2) -> bytes:
@@ -264,7 +289,7 @@ class MiniAudioPlayer(AudioPlayer):
     #: SIGNED16 采样格式下每样本字节数
     _SAMPLE_BYTES = 2
     #: PCM 缓冲队列容量（上限，防止原始 chunk 解码速度过快导致内存膨胀）
-    _BUFFER_MAX_CHUNKS = 64
+    _BUFFER_MAX_CHUNKS = 192
     #: 设备回调在缓冲暂时耗尽时，等待解码线程补充的最长时间（秒）。
     #: 解码通常能在数十毫秒内补充数据，优先等待而非立即插入静音，避免产生爆音。
     _BUFFER_WAIT_TIMEOUT = 0.1
@@ -384,8 +409,8 @@ class MiniAudioPlayer(AudioPlayer):
             解码器，保持解码状态，从而避免丢帧。
             """
 
-            def __init__(self, chunk_iter: Iterator[TTSResult]) -> None:
-                self._buffer = b""
+            def __init__(self, chunk_iter: Iterator[TTSResult], prefix: bytes = b"") -> None:
+                self._buffer = prefix
                 self._done = False
                 self._iter = chunk_iter
 
@@ -451,6 +476,28 @@ class MiniAudioPlayer(AudioPlayer):
                     decoder = miniaudio.stream_any(
                         source,
                         source_format=miniaudio.FileFormat.MP3,
+                        output_format=miniaudio.SampleFormat.SIGNED16,
+                        nchannels=nchannels,
+                        sample_rate=sample_rate,
+                    )
+                    for pcm_arr in decoder:
+                        if cancel.is_set():
+                            break
+                        pcm = pcm_arr.tobytes()
+                        if not pcm:
+                            continue
+                        if not _put_pcm(pcm):
+                            break
+                elif stream_format == "pcm":
+                    # Continuous raw mono SIGNED16 PCM stream (e.g. token-level streaming from
+                    # Chatterbox-Turbo). Feeding a streaming WAV header into miniaudio.stream_any
+                    # keeps the internal resampler state continuous across every chunk boundary.
+                    pcm_sr = first_chunk.sample_rate or 24000
+                    wav_header = _build_streaming_wav_header(pcm_sr, nchannels=1, sample_width=2)
+                    source = _ChunkStreamSource(chained, prefix=wav_header)
+                    decoder = miniaudio.stream_any(
+                        source,
+                        source_format=miniaudio.FileFormat.WAV,
                         output_format=miniaudio.SampleFormat.SIGNED16,
                         nchannels=nchannels,
                         sample_rate=sample_rate,
@@ -563,6 +610,10 @@ class MiniAudioPlayer(AudioPlayer):
                 except queue.Empty:
                     if cancel.is_set():
                         break
+                    logger.debug(
+                        "MiniAudio playback buffer underrun (inserted %.1f ms silence).",
+                        (need / framesize) * 1000.0 / sample_rate,
+                    )
                     frames_required = yield b"\x00" * need
                     need = max(frames_required, 1) * framesize
                     continue

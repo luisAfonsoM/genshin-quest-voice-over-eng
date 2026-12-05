@@ -21,7 +21,7 @@ DEFAULT_FPS = 4
 DEFAULT_LANGUAGE = "ch"
 DEFAULT_VOICE = "zh-CN-XiaoxiaoNeural"
 DEFAULT_FRAME_SIMILARITY_STEP = 4
-DEFAULT_DEBOUNCE_MS = 220
+DEFAULT_DEBOUNCE_MS = 160
 
 logger = logging.getLogger(__name__)
 
@@ -391,7 +391,7 @@ class AppConfig:
 
             model_path = self.tts_model_path or str(get_default_kokoro_model_dir())
             return TTSConfig(voice=self.voice, offline=True, model_path=model_path)
-        if self.tts_backend == "chatterbox":
+        if self.tts_backend in ("chatterbox", "qwen"):
             from genshin_voice_over.tts.backends.chatterbox_engine import get_chatterbox_voices_dir
 
             voices_dir = self.tts_model_path or str(get_chatterbox_voices_dir())
@@ -443,9 +443,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ocr", choices=["paddle", "rapid"], default=None, help="OCR 识别后端（默认 rapid）")
     parser.add_argument(
         "--tts",
-        choices=["edge", "kokoro", "chatterbox", "vits"],
+        choices=["edge", "kokoro", "chatterbox", "qwen", "vits"],
         default=None,
-        help="TTS backend (default edge; local CPU: kokoro; local GPU: chatterbox)",
+        help="TTS backend (default edge; local CPU: kokoro; local GPU: qwen / chatterbox)",
     )
     parser.add_argument(
         "--region",

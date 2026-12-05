@@ -42,6 +42,7 @@ _TTS_INSTALL_HINT = {
     "edge": "uv sync --extra tts-online",
     "kokoro": "uv sync --extra tts-kokoro",
     "chatterbox": "Set up ~/.genshin-quest-voice-over/chatterbox-venv (see docs/voiceover-expansion/ai-tts-backends.md)",
+    "qwen": "Set up ~/.genshin-quest-voice-over/qwen-tts-venv with faster-qwen3-tts",
     "vits": "uv sync --extra tts-offline",
 }
 
@@ -137,6 +138,13 @@ def _build_tts(backend: str, config: AppConfig) -> TextToSpeech:
 
         engine = ChatterboxTTSEngine()
         voices_dir = config.tts_model_path or str(get_chatterbox_voices_dir())
+        tts_cfg = TTSConfig(voice=config.voice, offline=True, model_path=voices_dir)
+    elif backend == "qwen":
+        from genshin_voice_over.tts import QwenTTSEngine
+        from genshin_voice_over.tts.backends.qwen_engine import get_qwen_voices_dir
+
+        engine = QwenTTSEngine()
+        voices_dir = config.tts_model_path or str(get_qwen_voices_dir())
         tts_cfg = TTSConfig(voice=config.voice, offline=True, model_path=voices_dir)
     elif backend == "vits":
         from genshin_voice_over.tts import VITSEngine
@@ -481,7 +489,7 @@ class VoiceOverApp:
                 _OCR_INSTALL_HINT,
                 "OCR",
             )
-            tts_fallback = "kokoro" if self._config.tts_backend in ("edge", "chatterbox") else "edge"
+            tts_fallback = "kokoro" if self._config.tts_backend in ("edge", "chatterbox", "qwen") else "edge"
             self._tts = _try_init_primary_and_fallback(
                 lambda b: _build_tts(b, self._config),
                 self._config.tts_backend,

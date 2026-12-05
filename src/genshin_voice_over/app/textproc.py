@@ -41,11 +41,11 @@ _SIMILARITY_THRESHOLD = 0.9
 _TERMINAL_PUNCT_CHARS = frozenset(".!?。！？…—\"”')]")
 
 # Sentence-ahead typewriter streaming thresholds:
-# Once a completed sentence (>= 55 chars -> ~3.5+ seconds of audio, enough runway to
-# finish pre-synthesizing Sentence 2 in the background even while Genshin is using the GPU)
-# has appeared stably across consecutive frames and the typewriter has moved >= 4 chars into
-# the next unfinished sentence, emit the locked sentence immediately.
-_SENTENCE_AHEAD_MIN_CHARS = 55
+# Once a completed sentence (>= 32 chars -> ~2+ seconds of audio, ample runway to
+# stream & pre-synthesize Sentence 2 in the background) has appeared stably across
+# consecutive frames and the typewriter has moved >= 4 chars into the next unfinished
+# sentence, emit the locked sentence immediately.
+_SENTENCE_AHEAD_MIN_CHARS = 32
 _SENTENCE_AHEAD_TAIL_MIN_CHARS = 4
 _SENTENCE_BOUNDARY_RE = re.compile(r"(?:(?:\.{3}|…)|[.!?。！？])[\"”')\]」』]*\s+")
 _ABBREV_END_RE = re.compile(r"\b(?:Mr|Mrs|Ms|Dr|St|Prof|Sr|Jr|Lv|No|vs|etc)\.$", re.IGNORECASE)
@@ -310,9 +310,10 @@ class TextTracker:
                 continue
             if _ABBREV_END_RE.search(prefix):
                 continue
-            # Mid-sentence dramatic ellipsis ("searched... and if you could") continues with
-            # a lowercase word — never split a single sentence there!
-            if (prefix.endswith("...") or prefix.endswith("…")) and tail[0].islower():
+            # Never split a sentence before a lowercase continuation — handles both mid-sentence
+            # dramatic ellipses ("searched... and if you could") and inline quoted exclamations
+            # ('"I\'ll wait for you, mwahaha!" nonsense when you...').
+            if tail[0].islower():
                 continue
             # Ignore decimals like "3.5" (sentence regex requires whitespace, so mostly safe,
             # but guard single-char initials like "A. B.")
@@ -327,12 +328,12 @@ class TextTracker:
         return best
 
     def _effective_debounce_seconds(self, text: str) -> float:
-        """Use 1x debounce for punctuated complete lines, 3.5x when text looks mid-sentence."""
+        """Use 1x debounce for punctuated complete lines, >=750ms (3.5x) when text looks mid-sentence."""
         if not text:
             return self._debounce_seconds
         if text[-1] in _TERMINAL_PUNCT_CHARS:
             return self._debounce_seconds
-        return self._debounce_seconds * 3.5
+        return max(self._debounce_seconds * 3.5, 0.75)
 
     def _commit(self, cleaned: str, speaker: str, speaker_title: str) -> PlayRequest | None:
         """将已确认的文本与历史状态比对并产出播放请求。"""
@@ -497,13 +498,27 @@ class TextTracker:
         # 已播出的同一句（完全一致或帧间轻微抖动）：直接同步状态并清空残留缓冲。
         # 注意：若文本仍在增长（如长句末尾补出 "was 'Phobos.'"），即便整体相似度 >= 0.90
         # 也不得当作抖动吞掉，必须让它继续进入防抖并只补播新增后缀。
+        # 若上一句已以句末标点结束，要求新增长度 >= 6 才视为真正追加（过滤末尾颗粒噪点如 "to0..." -> "too.o6"）。
+        min_growth_chars = 6 if (self._last_text and self._last_text[-1] in _TERMINAL_PUNCT_CHARS) else 3
         is_extending_last = bool(
             self._last_text
-            and len(cleaned) >= len(self._last_text) + 3
+            and len(cleaned) >= len(self._last_text) + min_growth_chars
             and self._is_fuzzy_growth(self._last_text, cleaned)
         )
         if cleaned == self._last_text or (not is_extending_last and self._is_similar(self._last_text, cleaned)):
             self._last_text = cleaned
+            self._resolve_speaker(speaker, same_sentence=True)
+            self._clear_pending()
+            return None
+
+        # Ignore transient partial OCR drops where a prefix/substring of the already-spoken
+        # sentence briefly flickers (e.g. line 2 disappears for 1 frame); never emit it as a
+        # brand-new [full] line that wipes _last_text and triggers a replay on the next frame.
+        if (
+            self._last_text
+            and len(cleaned) < len(self._last_text)
+            and (self._last_text.startswith(cleaned) or self._is_fuzzy_growth(cleaned, self._last_text))
+        ):
             self._resolve_speaker(speaker, same_sentence=True)
             self._clear_pending()
             return None

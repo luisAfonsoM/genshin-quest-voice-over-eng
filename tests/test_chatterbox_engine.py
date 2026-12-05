@@ -144,3 +144,82 @@ def test_exact_named_character_voice_matching_and_pool_isolation(
     assert router.resolve("Monsieur Os").voice == "char/Monsieur Os"
     # Random NPC still gets a generic NPC voice, never Paimon's clip
     assert router.resolve("Random Guard").voice == "male_adult_calm_ex01"
+
+
+def test_chatterbox_engine_streams_chunked_pcm_incrementally(tmp_path: Path) -> None:
+    import http.server
+    import json
+    import threading
+    import time
+
+    (tmp_path / "female_heart.wav").write_bytes(b"RIFF")
+
+    chunk1 = b"\x01\x00" * 1200  # 50 ms @ 24 kHz mono
+    chunk2 = b"\x02\x00" * 1200
+
+    class _MockSidecar(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self) -> None:
+            if self.path == "/health":
+                body = json.dumps(
+                    {
+                        "status": "ok",
+                        "model": "chatterbox-turbo",
+                        "device": "cuda",
+                        "streaming": True,
+                        "sample_rate": 24000,
+                        "voices": ["female_heart"],
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", 0))
+            _ = self.rfile.read(length)
+            if self.path == "/synthesize-stream":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.send_header("X-Sample-Rate", "24000")
+                self.end_headers()
+                # Split across an odd byte boundary to test 2-byte sample alignment carry
+                part_a = chunk1[:-1]
+                part_b = chunk1[-1:] + chunk2
+                for part in (part_a, part_b):
+                    self.wfile.write(f"{len(part):x}\r\n".encode("ascii") + part + b"\r\n")
+                    self.wfile.flush()
+                    time.sleep(0.05)
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, _format: str, *_args: object) -> None:
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), _MockSidecar)
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+
+    engine = ChatterboxTTSEngine(port=port)
+    try:
+        assert engine.initialize(TTSConfig(voice="female_heart", offline=True, model_path=str(tmp_path)))
+        results = list(engine.synthesize_stream("Hello world."))
+        assert len(results) >= 2
+        assert all(r.format == "pcm" and r.sample_rate == 24000 for r in results)
+        assert all(len(r.audio_data) % 2 == 0 for r in results)
+        assert b"".join(r.audio_data for r in results) == chunk1 + chunk2
+    finally:
+        engine.release()
+        srv.shutdown()
+        srv.server_close()

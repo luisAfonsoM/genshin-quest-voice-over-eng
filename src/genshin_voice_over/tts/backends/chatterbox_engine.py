@@ -13,6 +13,8 @@ keeps it warm across GUI Stop/Start cycles, and cleans it up cleanly on process 
 from __future__ import annotations
 
 import atexit
+import contextlib
+import http.client
 import json
 import logging
 import os
@@ -39,10 +41,11 @@ DEFAULT_CHATTERBOX_PORT = 8123
 DEFAULT_CHATTERBOX_VOICE = "female_heart"
 _STARTUP_TIMEOUT_SECONDS = 90.0
 _REQUEST_TIMEOUT_SECONDS = 45.0
+_STREAM_READ_BYTES = 16384
 _INTER_CHUNK_PAUSE_MS = 90
-# Require ~55 chars (~3.5+ seconds of audio) for Chunk 1 so Chunk 2 finishes synthesizing
-# on GPU (even while 4K Genshin is active) before Chunk 1 finishes playing — zero mid-line stalls.
-_FIRST_CHUNK_MIN_CHARS = 55
+# Keep short opening sentences (<32 chars like "Oh!" or "Wait.") attached to the next
+# sentence so Chatterbox maintains natural prosody; token-level streaming handles TTFA.
+_FIRST_CHUNK_MIN_CHARS = 32
 
 
 def split_chatterbox_chunks(text: str) -> list[tuple[str, int]]:
@@ -230,6 +233,7 @@ class ChatterboxTTSEngine(TextToSpeech):
         self._voices_dir: Path = get_chatterbox_voices_dir()
         self._voices: list[str] = []
         self._sample_rate: int = 24000
+        self._server_streaming: bool = False
         self._initialized = False
 
     def initialize(self, config: TTSConfig) -> bool:
@@ -247,9 +251,24 @@ class ChatterboxTTSEngine(TextToSpeech):
         self._config = config
         self._voices = list(health.get("voices") or list_all_local_chatterbox_voices(voices_dir))
         self._sample_rate = int(health.get("sample_rate") or 24000)
+        self._server_streaming = bool(health.get("streaming", False))
         self._initialized = True
-        logger.info("Chatterbox TTS engine initialized (%d voices, url=%s).", len(self._voices), self._base_url)
+        logger.info(
+            "Chatterbox TTS engine initialized (%d voices, streaming=%s, url=%s).",
+            len(self._voices),
+            self._server_streaming,
+            self._base_url,
+        )
         return True
+
+    def _resolve_voice(self, voice: str | None) -> str:
+        assert self._config is not None
+        chosen = (voice or self._config.voice or DEFAULT_CHATTERBOX_VOICE).strip()
+        if chosen not in self._voices and self._voices:
+            fallback = DEFAULT_CHATTERBOX_VOICE if DEFAULT_CHATTERBOX_VOICE in self._voices else self._voices[0]
+            logger.warning("Chatterbox voice '%s' not found; falling back to '%s'.", chosen, fallback)
+            chosen = fallback
+        return chosen
 
     def _synth_piece(
         self,
@@ -259,13 +278,7 @@ class ChatterboxTTSEngine(TextToSpeech):
         is_final: bool,
         trailing_pause_ms: int | None = None,
     ) -> TTSResult:
-        assert self._config is not None
-        chosen = (voice or self._config.voice or DEFAULT_CHATTERBOX_VOICE).strip()
-        if chosen not in self._voices and self._voices:
-            fallback = DEFAULT_CHATTERBOX_VOICE if DEFAULT_CHATTERBOX_VOICE in self._voices else self._voices[0]
-            logger.warning("Chatterbox voice '%s' not found; falling back to '%s'.", chosen, fallback)
-            chosen = fallback
-
+        chosen = self._resolve_voice(voice)
         pause_ms = 0 if is_final else (_INTER_CHUNK_PAUSE_MS if trailing_pause_ms is None else trailing_pause_ms)
         payload = json.dumps(
             {
@@ -298,6 +311,62 @@ class ChatterboxTTSEngine(TextToSpeech):
             is_final=is_final,
         )
 
+    def _stream_piece(
+        self,
+        text: str,
+        voice: str | None,
+        *,
+        is_final: bool,
+        trailing_pause_ms: int | None = None,
+    ) -> Iterator[TTSResult]:
+        chosen = self._resolve_voice(voice)
+        pause_ms = 0 if is_final else (_INTER_CHUNK_PAUSE_MS if trailing_pause_ms is None else trailing_pause_ms)
+        payload = json.dumps(
+            {
+                "text": text,
+                "voice": chosen,
+                "temperature": 0.8,
+                "trailing_pause_ms": pause_ms,
+            }
+        ).encode("utf-8")
+        conn = http.client.HTTPConnection("127.0.0.1", self._port, timeout=_REQUEST_TIMEOUT_SECONDS)
+        try:
+            conn.request(
+                "POST",
+                "/synthesize-stream",
+                body=payload,
+                headers={"Content-Type": "application/json"},
+            )
+            resp = conn.getresponse()
+            if resp.status != 200:
+                detail = resp.read().decode("utf-8", errors="replace")
+                raise RuntimeError(f"HTTP {resp.status}: {detail}")
+            sr = int(resp.getheader("X-Sample-Rate") or self._sample_rate)
+            carry = b""
+            while True:
+                raw = resp.read1(_STREAM_READ_BYTES)
+                if not raw:
+                    break
+                if carry:
+                    raw = carry + raw
+                    carry = b""
+                if len(raw) % 2 == 1:
+                    carry = raw[-1:]
+                    raw = raw[:-1]
+                if raw:
+                    yield TTSResult(
+                        audio_data=raw,
+                        format="pcm",
+                        sample_rate=sr,
+                        text=text,
+                        is_final=False,
+                    )
+        except Exception as exc:
+            raise RuntimeError(f"Chatterbox sidecar streaming failed: {exc}") from exc
+        finally:
+            with contextlib.suppress(Exception):
+                conn.close()
+
     def synthesize(self, text: str, voice: str | None = None) -> TTSResult:
         """Synthesize text into a single WAV ``TTSResult`` via the sidecar."""
         if not text or not text.strip():
@@ -307,7 +376,7 @@ class ChatterboxTTSEngine(TextToSpeech):
         return self._synth_piece(text.strip(), voice, is_final=True)
 
     def synthesize_stream(self, text: str, voice: str | None = None) -> Iterator[TTSResult]:
-        """Synthesize sentence chunks sequentially for low-latency WAV streaming."""
+        """Stream synthesized PCM chunks (or WAV sentences if sidecar lacks streaming)."""
         if not text or not text.strip():
             raise ValueError("text must not be empty.")
         if not self._initialized or self._config is None:
@@ -316,12 +385,21 @@ class ChatterboxTTSEngine(TextToSpeech):
         chunks = split_chatterbox_chunks(text)
         last_idx = len(chunks) - 1
         for idx, (sentence, pause_ms) in enumerate(chunks):
-            yield self._synth_piece(sentence, voice, is_final=(idx == last_idx), trailing_pause_ms=pause_ms)
+            if self._server_streaming:
+                yield from self._stream_piece(
+                    sentence,
+                    voice,
+                    is_final=(idx == last_idx),
+                    trailing_pause_ms=pause_ms,
+                )
+            else:
+                yield self._synth_piece(sentence, voice, is_final=(idx == last_idx), trailing_pause_ms=pause_ms)
 
     def release(self) -> None:
         """Release client state (keeps the local sidecar warm until process exit)."""
         self._config = None
         self._voices = []
+        self._server_streaming = False
         self._initialized = False
         logger.info("Chatterbox TTS engine released (sidecar kept warm until exit).")
 

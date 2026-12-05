@@ -34,7 +34,14 @@ from genshin_voice_over.app.voice_router import (
     SpeakerVoiceRouter,
     curated_voices_for_language,
 )
-from genshin_voice_over.tts import ChatterboxTTSEngine, EdgeTTSEngine, KokoroTTSEngine, TextToSpeech, TTSConfig
+from genshin_voice_over.tts import (
+    ChatterboxTTSEngine,
+    EdgeTTSEngine,
+    KokoroTTSEngine,
+    QwenTTSEngine,
+    TextToSpeech,
+    TTSConfig,
+)
 from genshin_voice_over.tts.backends.chatterbox_engine import (
     get_chatterbox_voices_dir,
     infer_chatterbox_voice_gender,
@@ -439,7 +446,7 @@ class VoiceProfilesDialog(ctk.CTkToplevel):
         voice_id = voice.strip()
         if not voice_id:
             return
-        if self._backend not in ("edge", "kokoro", "chatterbox"):
+        if self._backend not in ("edge", "kokoro", "chatterbox", "qwen"):
             self._status_var.set(f"Preview is not supported for backend '{self._backend}'.")
             return
         self._status_var.set(f"Previewing {speaker} with {voice_id} ({self._backend})...")
@@ -465,6 +472,13 @@ class VoiceProfilesDialog(ctk.CTkToplevel):
             )
         elif self._backend == "chatterbox":
             tts = ChatterboxTTSEngine()
+            tts_cfg = TTSConfig(
+                voice=voice_id,
+                offline=True,
+                model_path=self._model_path or str(get_chatterbox_voices_dir()),
+            )
+        elif self._backend == "qwen":
+            tts = QwenTTSEngine()
             tts_cfg = TTSConfig(
                 voice=voice_id,
                 offline=True,

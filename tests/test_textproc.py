@@ -309,3 +309,42 @@ def test_text_tracker_long_200plus_char_paragraph_ignores_punctuation_flicker() 
     # Two punctuation flickers on a >200-char paragraph MUST NOT replay the paragraph!
     assert tracker.should_play(flickered, "Monsieur Os", now=2.0) is None
     assert tracker.flush(now=3.0) is None
+
+
+def test_text_tracker_ignores_transient_partial_ocr_drop_without_replaying() -> None:
+    """A 1-frame partial OCR drop of an already-spoken line must not wipe _last_text or replay."""
+    tracker = TextTracker(debounce_ms=150)
+    full_line = 'Well, "fell dragon" was the name they gave, but it was no more than a vishap that was a teensy bit stronger than normal.'
+    dropped_line = 'Well, "fell dragon" was the name they gave, but it was no more than'
+
+    assert tracker.should_play(full_line, "Monsieur Os", now=1.0) is None
+    first = tracker.flush(now=1.2)
+    assert first is not None and first.kind == "full" and first.text == full_line
+
+    # Transient OCR drop to line 1 only -> ignored, must NOT emit or wipe _last_text
+    assert tracker.should_play(dropped_line, "Monsieur Os", now=1.5) is None
+    assert tracker.flush(now=2.5) is None
+
+    # Full line reappears -> still already spoken, must NOT replay!
+    assert tracker.should_play(full_line, "Monsieur Os", now=2.6) is None
+    assert tracker.flush(now=3.0) is None
+
+
+def test_text_tracker_ignores_trailing_speckle_and_inline_quote_lowercase() -> None:
+    """Trailing OCR speckle ('to0...' -> 'too.o6') and inline quoted '!' + lowercase must not split."""
+    tracker = TextTracker(debounce_ms=200)
+    spoken = "Yup, that bit where he kicked up a storm in Mondstadt. We had a big fight because of it, to0..."
+    speckled = "Yup, that bit where he kicked up a storm in Mondstadt. We had a big fight because of it, too.o6"
+    assert tracker.should_play(spoken, "Paimon", now=1.0) is None
+    first = tracker.flush(now=1.3)
+    assert first is not None and first.kind == "full"
+    # Trailing particle speckle adding <=5 chars after terminal punctuation must NOT emit 'too.o6'
+    assert tracker.should_play(speckled, "Paimon", now=5.0) is None
+    assert tracker.flush(now=6.0) is None
+
+    # Inline quoted exclamation followed by lowercase continuation ('"..., mwahaha!" nonsense') stays intact
+    t2 = TextTracker(debounce_ms=200)
+    p1 = "What's with this \"I'll wait for you at Domus Aurea, mwahaha!\""
+    p2 = "What's with this \"I'll wait for you at Domus Aurea, mwahaha!\" nonsense when you"
+    assert t2.should_play(p1, "Paimon", now=1.0) is None
+    assert t2.should_play(p2, "Paimon", now=1.3) is None
