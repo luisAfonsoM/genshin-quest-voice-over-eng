@@ -6,6 +6,22 @@ This fork diverges from upstream [`MorningK/genshin-quest-voice-over`](https://g
 
 ---
 
+## [0.5.2] - 2026-12-06
+
+### Added
+- **Hot-Swappable Multi-LoRA Support for Qwen3-TTS 1.7B** (`scripts/qwen_tts_server.py`, `scripts/train_qwen_lora.py`):
+  - Auto-discovers all `*.lora.pt` adapters in `voices/chatterbox/` and `voices/chatterbox/characters/` before CUDA graph capture, storing adapter weights in pinned CPU RAM (**0 MB extra VRAM**) and hot-swapping them in-place into fixed GPU buffers (`~4.5 ms` on speaker switch, `0.01 ms` toggle to `0.0` for base voices, **zero CUDA graph recapture**).
+  - Added reusable `scripts/train_qwen_lora.py` LoRA trainer (`r=16, alpha=32`, 231 linear layers across `talker.model` + `code_predictor.model`, `8×` EOS loss weighting, fixed upstream Qwen3-TTS double-label-shift bug in `code_predictor`, 80% ICL / 20% x-vector training mix).
+  - Added trailing-silence EOS safety guard in `qwen_tts_server.py` and `/health` reporting of all loaded `lora_voices`.
+- **ElevenLabs Cloud Streaming TTS Backend (`tts_backend="elevenlabs"`)** (`src/genshin_voice_over/tts/backends/elevenlabs_engine.py`, `app/voice_router.py`, `gui/window.py`, `gui/voice_profiles_dialog.py`):
+  - Streams raw 24 kHz mono signed-16-bit PCM directly into `MiniAudioPlayer` using **`eleven_v4_turbo`** by default (`~150–220 ms` warm TTFA, `0.5×` credit cost; overridable via `ELEVENLABS_MODEL`), closing the HTTPS stream immediately on click-through.
+  - Auto-discovers custom/cloned voices on the user's ElevenLabs account (e.g. an Instant Voice Clone named `Paimon` → `char/paimon`) so `SpeakerVoiceRouter` routes named characters automatically while casting all other NPCs across 20 curated premade voices with gender/age/archetype metadata.
+  - Wired into CLI (`--tts elevenlabs`), GUI TTS Backend dropdown (live switching via Stop → change backend → Start), Character Voices Manager preview, and unit tests (`tests/test_elevenlabs_engine.py`).
+- **Onboarding Guide** (`INSTRUCTIONS.md`, `.env.example`):
+  - Added step-by-step Windows setup instructions covering quick start (`edge` / `kokoro`), isolated RTX CUDA setup for `qwen` (with `transformers==5.15.1` pin and voice/LoRA pack layout), `elevenlabs` setup, and optional Gemini Vision casting.
+
+---
+
 ## [0.5.0] - 2026-12-05
 
 ### Added
