@@ -28,6 +28,7 @@ from genshin_voice_over.app.speaker_gender import (
 )
 from genshin_voice_over.app.voice_map_store import load_voice_map, save_voice_map
 from genshin_voice_over.app.voice_router import (
+    CURATED_ELEVENLABS_EN_VOICES,
     CURATED_EN_VOICES,
     CURATED_KOKORO_EN_VOICES,
     CURATED_ZH_VOICES,
@@ -37,6 +38,7 @@ from genshin_voice_over.app.voice_router import (
 from genshin_voice_over.tts import (
     ChatterboxTTSEngine,
     EdgeTTSEngine,
+    ElevenLabsTTSEngine,
     KokoroTTSEngine,
     QwenTTSEngine,
     TextToSpeech,
@@ -52,7 +54,8 @@ logger = logging.getLogger(__name__)
 
 _GENDER_OPTIONS: list[str] = ["Auto", "Female", "Male"]
 _VOICE_GENDER_LOOKUP: dict[str, SpeakerGender] = {
-    entry.voice: entry.gender for entry in (*CURATED_EN_VOICES, *CURATED_ZH_VOICES, *CURATED_KOKORO_EN_VOICES)
+    entry.voice: entry.gender
+    for entry in (*CURATED_EN_VOICES, *CURATED_ZH_VOICES, *CURATED_KOKORO_EN_VOICES, *CURATED_ELEVENLABS_EN_VOICES)
 }
 
 
@@ -446,7 +449,7 @@ class VoiceProfilesDialog(ctk.CTkToplevel):
         voice_id = voice.strip()
         if not voice_id:
             return
-        if self._backend not in ("edge", "kokoro", "chatterbox", "qwen"):
+        if self._backend not in ("edge", "kokoro", "chatterbox", "qwen", "elevenlabs"):
             self._status_var.set(f"Preview is not supported for backend '{self._backend}'.")
             return
         self._status_var.set(f"Previewing {speaker} with {voice_id} ({self._backend})...")
@@ -484,6 +487,9 @@ class VoiceProfilesDialog(ctk.CTkToplevel):
                 offline=True,
                 model_path=self._model_path or str(get_chatterbox_voices_dir()),
             )
+        elif self._backend == "elevenlabs":
+            tts = ElevenLabsTTSEngine()
+            tts_cfg = TTSConfig(voice=voice_id, offline=False)
         else:
             tts = EdgeTTSEngine()
             tts_cfg = TTSConfig(voice=voice_id)

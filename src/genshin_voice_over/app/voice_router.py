@@ -197,6 +197,34 @@ CURATED_KOKORO_EN_VOICES: tuple[CuratedVoice, ...] = (
     CuratedVoice("bm_lewis", SpeakerGender.MALE, AgeGroup.ELDER, (VoiceArchetype.CALM, VoiceArchetype.SCHOLAR)),
 )
 
+# Curated ElevenLabs premade English voice pool with gender, age, and archetype metadata.
+# Custom cloned voices on the user's account (e.g. char/paimon) are discovered automatically
+# at runtime and kept out of the generic NPC pool so exact character routing works cleanly.
+CURATED_ELEVENLABS_EN_VOICES: tuple[CuratedVoice, ...] = (
+    # Female
+    CuratedVoice("el_jessica", SpeakerGender.FEMALE, AgeGroup.CHILD, (VoiceArchetype.BRIGHT, VoiceArchetype.WARM)),
+    CuratedVoice("el_laura", SpeakerGender.FEMALE, AgeGroup.YOUNG, (VoiceArchetype.BRIGHT,)),
+    CuratedVoice("el_sarah", SpeakerGender.FEMALE, AgeGroup.ADULT, (VoiceArchetype.CALM, VoiceArchetype.WARM)),
+    CuratedVoice("el_bella", SpeakerGender.FEMALE, AgeGroup.YOUNG, (VoiceArchetype.WARM, VoiceArchetype.BRIGHT)),
+    CuratedVoice("el_alice", SpeakerGender.FEMALE, AgeGroup.ADULT, (VoiceArchetype.SCHOLAR, VoiceArchetype.NOBLE)),
+    CuratedVoice("el_matilda", SpeakerGender.FEMALE, AgeGroup.ADULT, (VoiceArchetype.SCHOLAR, VoiceArchetype.CALM)),
+    CuratedVoice("el_lily", SpeakerGender.FEMALE, AgeGroup.ELDER, (VoiceArchetype.NOBLE, VoiceArchetype.WARM)),
+    # Male
+    CuratedVoice("el_liam", SpeakerGender.MALE, AgeGroup.CHILD, (VoiceArchetype.BRIGHT,)),
+    CuratedVoice("el_will", SpeakerGender.MALE, AgeGroup.YOUNG, (VoiceArchetype.WARM, VoiceArchetype.CALM)),
+    CuratedVoice("el_harry", SpeakerGender.MALE, AgeGroup.YOUNG, (VoiceArchetype.SOLDIER, VoiceArchetype.GRUFF)),
+    CuratedVoice("el_charlie", SpeakerGender.MALE, AgeGroup.ADULT, (VoiceArchetype.SOLDIER, VoiceArchetype.WARM)),
+    CuratedVoice("el_callum", SpeakerGender.MALE, AgeGroup.ADULT, (VoiceArchetype.GRUFF,)),
+    CuratedVoice("el_adam", SpeakerGender.MALE, AgeGroup.ADULT, (VoiceArchetype.SOLDIER, VoiceArchetype.GRUFF)),
+    CuratedVoice("el_eric", SpeakerGender.MALE, AgeGroup.ADULT, (VoiceArchetype.WARM, VoiceArchetype.CALM)),
+    CuratedVoice("el_chris", SpeakerGender.MALE, AgeGroup.ADULT, (VoiceArchetype.WARM,)),
+    CuratedVoice("el_roger", SpeakerGender.MALE, AgeGroup.ADULT, (VoiceArchetype.CALM,)),
+    CuratedVoice("el_daniel", SpeakerGender.MALE, AgeGroup.ADULT, (VoiceArchetype.SCHOLAR, VoiceArchetype.NOBLE)),
+    CuratedVoice("el_george", SpeakerGender.MALE, AgeGroup.ELDER, (VoiceArchetype.WARM, VoiceArchetype.SCHOLAR)),
+    CuratedVoice("el_brian", SpeakerGender.MALE, AgeGroup.ELDER, (VoiceArchetype.CALM, VoiceArchetype.NOBLE)),
+    CuratedVoice("el_bill", SpeakerGender.MALE, AgeGroup.ELDER, (VoiceArchetype.CALM, VoiceArchetype.WARM)),
+)
+
 
 def normalize_character_slug(name: str) -> str:
     """Normalize a speaker name or filename stem into a space-insensitive lookup key."""
@@ -254,6 +282,16 @@ def curated_voices_for_language(default_voice: str, *, backend: str = DEFAULT_VO
     if backend == "kokoro":
         voices = [entry.voice for entry in CURATED_KOKORO_EN_VOICES]
         if default_voice and default_voice not in voices and "_" in default_voice:
+            voices.insert(0, default_voice)
+        return voices
+
+    if backend == "elevenlabs":
+        voices = [entry.voice for entry in CURATED_ELEVENLABS_EN_VOICES]
+        if "el_river" not in voices:
+            voices.append("el_river")
+        if "char/paimon" not in voices:
+            voices.append("char/paimon")
+        if default_voice and default_voice not in voices and (default_voice.startswith(("el_", "char/"))):
             voices.insert(0, default_voice)
         return voices
 
@@ -318,7 +356,12 @@ class SpeakerVoiceRouter:
         self._vision_casting = vision_casting
         self._character_voices: dict[str, str] = self._build_character_voices(available_voices, backend=backend)
         self._pool = self._build_pool(default_voice, available_voices, backend=backend)
-        all_curated = (*CURATED_ZH_VOICES, *CURATED_EN_VOICES, *CURATED_KOKORO_EN_VOICES)
+        all_curated = (
+            *CURATED_ZH_VOICES,
+            *CURATED_EN_VOICES,
+            *CURATED_KOKORO_EN_VOICES,
+            *CURATED_ELEVENLABS_EN_VOICES,
+        )
         self._genders: dict[str, SpeakerGender] = {entry.voice: entry.gender for entry in all_curated}
         self._ages: dict[str, AgeGroup] = {entry.voice: entry.age_group for entry in all_curated}
         self._archetypes: dict[str, tuple[VoiceArchetype, ...]] = {
@@ -356,10 +399,12 @@ class SpeakerVoiceRouter:
         backend: str = DEFAULT_VOICE_MAP_BACKEND,
     ) -> dict[str, str]:
         """Extract exact named-character clips (``char/<name>``) into a normalized slug lookup."""
-        if backend not in ("chatterbox", "qwen"):
+        if backend not in ("chatterbox", "qwen", "elevenlabs"):
             return {}
         if available_voices is not None:
             raw = [v for v in available_voices if v.startswith("char/")]
+        elif backend == "elevenlabs":
+            raw = []
         else:
             from genshin_voice_over.tts.backends.chatterbox_engine import list_local_chatterbox_character_voices
 
@@ -404,6 +449,19 @@ class SpeakerVoiceRouter:
             if not candidates:
                 logger.warning(
                     "No usable Kokoro voice in pool (default=%s, available=%d); speaker voice switching disabled.",
+                    default_voice,
+                    len(available_voices or []),
+                )
+            return candidates
+
+        if backend == "elevenlabs":
+            candidates = [entry.voice for entry in CURATED_ELEVENLABS_EN_VOICES if entry.voice != default_voice]
+            if available_voices:
+                available = set(available_voices)
+                candidates = [v for v in candidates if v in available]
+            if not candidates:
+                logger.warning(
+                    "No usable ElevenLabs voice in pool (default=%s, available=%d); speaker voice switching disabled.",
                     default_voice,
                     len(available_voices or []),
                 )

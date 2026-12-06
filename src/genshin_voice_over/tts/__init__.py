@@ -7,6 +7,7 @@
 from genshin_voice_over.tts.backends import (
     ChatterboxTTSEngine,
     EdgeTTSEngine,
+    ElevenLabsTTSEngine,
     KokoroTTSEngine,
     QwenTTSEngine,
     VITSEngine,
@@ -16,6 +17,7 @@ from genshin_voice_over.tts.base import TextToSpeech, TTSConfig, TTSResult
 __all__ = [
     "ChatterboxTTSEngine",
     "EdgeTTSEngine",
+    "ElevenLabsTTSEngine",
     "KokoroTTSEngine",
     "QwenTTSEngine",
     "TextToSpeech",

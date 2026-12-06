@@ -396,6 +396,8 @@ class AppConfig:
 
             voices_dir = self.tts_model_path or str(get_chatterbox_voices_dir())
             return TTSConfig(voice=self.voice, offline=True, model_path=voices_dir)
+        if self.tts_backend == "elevenlabs":
+            return TTSConfig(voice=self.voice, offline=False, model_path=self.tts_model_path)
         return TTSConfig(voice=self.voice)
 
 
@@ -443,9 +445,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ocr", choices=["paddle", "rapid"], default=None, help="OCR 识别后端（默认 rapid）")
     parser.add_argument(
         "--tts",
-        choices=["edge", "kokoro", "chatterbox", "qwen", "vits"],
+        choices=["edge", "kokoro", "chatterbox", "qwen", "elevenlabs", "vits"],
         default=None,
-        help="TTS backend (default edge; local CPU: kokoro; local GPU: qwen / chatterbox)",
+        help="TTS backend (default edge; local CPU: kokoro; local GPU: qwen / chatterbox; cloud: elevenlabs)",
     )
     parser.add_argument(
         "--region",

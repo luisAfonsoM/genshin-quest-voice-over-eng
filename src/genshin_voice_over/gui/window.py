@@ -97,6 +97,30 @@ _KOKORO_VOICE_PRESETS: list[str] = [
     "bm_lewis",
 ]
 
+_ELEVENLABS_VOICE_PRESETS: list[str] = [
+    "el_sarah",
+    "el_river",
+    "el_jessica",
+    "el_laura",
+    "el_bella",
+    "el_alice",
+    "el_matilda",
+    "el_lily",
+    "el_liam",
+    "el_will",
+    "el_harry",
+    "el_charlie",
+    "el_callum",
+    "el_adam",
+    "el_eric",
+    "el_chris",
+    "el_roger",
+    "el_daniel",
+    "el_george",
+    "el_brian",
+    "el_bill",
+]
+
 _LANGUAGE_PRESETS: list[str] = ["en", "ch", "ch_en", "japan", "korean"]
 
 # 动态状态色（运行状态元素色圆点，需随状态切换，无法由静态主题文件表达）
@@ -316,7 +340,7 @@ class MainWindow:
         self._tts_var = ctk.StringVar(value="edge")
         tts = ctk.CTkOptionMenu(
             body,
-            values=["edge", "kokoro", "chatterbox", "qwen", "vits"],
+            values=["edge", "kokoro", "chatterbox", "qwen", "elevenlabs", "vits"],
             variable=self._tts_var,
             width=116,
             command=self._on_tts_backend_change,
@@ -987,6 +1011,7 @@ class MainWindow:
 
         backend = self._tts_var.get()
         is_kokoro = backend == "kokoro"
+        is_elevenlabs = backend == "elevenlabs"
         is_voice_clone = backend in ("chatterbox", "qwen")
         model_enabled = backend in ("vits", "kokoro", "chatterbox", "qwen")
         state = "normal" if model_enabled else "disabled"
@@ -996,6 +1021,8 @@ class MainWindow:
 
         if is_kokoro:
             presets = _KOKORO_VOICE_PRESETS
+        elif is_elevenlabs:
+            presets = _ELEVENLABS_VOICE_PRESETS
         elif is_voice_clone:
             presets = list_local_chatterbox_voices() or [DEFAULT_CHATTERBOX_VOICE]
         else:
@@ -1007,8 +1034,15 @@ class MainWindow:
             current_voice = self._voice_var.get().strip()
             if is_kokoro and current_voice not in _KOKORO_VOICE_PRESETS:
                 self._voice_var.set("af_heart")
+            elif is_elevenlabs and current_voice not in _ELEVENLABS_VOICE_PRESETS:
+                self._voice_var.set("el_sarah")
             elif is_voice_clone and current_voice not in presets:
-                self._voice_var.set(DEFAULT_CHATTERBOX_VOICE if DEFAULT_CHATTERBOX_VOICE in presets else presets[0])
+                preferred = (
+                    "female_adult_calm_raiden"
+                    if "female_adult_calm_raiden" in presets
+                    else (DEFAULT_CHATTERBOX_VOICE if DEFAULT_CHATTERBOX_VOICE in presets else presets[0])
+                )
+                self._voice_var.set(preferred)
             elif backend == "edge" and ("-" not in current_voice or not current_voice):
                 self._voice_var.set("en-US-JennyNeural")
 
