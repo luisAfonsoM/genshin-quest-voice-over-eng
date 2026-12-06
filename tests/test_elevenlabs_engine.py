@@ -136,3 +136,24 @@ def test_router_routes_paimon_to_cloned_voice_and_npcs_to_curated_pool(tmp_path:
     assert npc.voice != "el_sarah"
     assert npc.voice in ELEVENLABS_PREMADE_VOICES
     assert "el_sarah" in curated_voices_for_language("el_sarah", backend="elevenlabs")
+
+
+def test_router_never_persists_placeholder_speakers() -> None:
+    available = [*ELEVENLABS_PREMADE_VOICES.keys(), "char/paimon"]
+    save_mock = MagicMock()
+    with (
+        patch("genshin_voice_over.app.voice_router.load_voice_map", return_value={"???": "el_george"}),
+        patch("genshin_voice_over.app.voice_router.save_voice_map", save_mock),
+        patch("genshin_voice_over.app.voice_router.load_gender_overrides", return_value={}),
+    ):
+        router = SpeakerVoiceRouter(
+            default_voice="el_sarah",
+            available_voices=available,
+            backend="elevenlabs",
+            vision_casting=False,
+        )
+        mystery = router.resolve("???")
+
+    assert mystery.voice == "el_sarah"
+    assert mystery.is_default is True
+    assert not save_mock.called

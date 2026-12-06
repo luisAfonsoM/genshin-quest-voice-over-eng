@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from genshin_voice_over.app.textproc import TextTracker, filter_ui_noise
+from genshin_voice_over.app.textproc import TextTracker, filter_ui_noise, split_merged_speaker_prefix
 from genshin_voice_over.recognition.dialogue_gate import join_ocr_segments
 from genshin_voice_over.recognition.preprocess import downscale_to_max_side
 
@@ -348,3 +348,34 @@ def test_text_tracker_ignores_trailing_speckle_and_inline_quote_lowercase() -> N
     p2 = "What's with this \"I'll wait for you at Domus Aurea, mwahaha!\" nonsense when you"
     assert t2.should_play(p1, "Paimon", now=1.0) is None
     assert t2.should_play(p2, "Paimon", now=1.3) is None
+
+
+def test_split_merged_speaker_prefix_only_splits_merged_header() -> None:
+    # Merged speaker label + capitalized sentence start -> split cleanly
+    text, speaker = split_merged_speaker_prefix("Paimon Don't worry, we'll get you out!", "")
+    assert speaker == "Paimon"
+    assert text == "Don't worry, we'll get you out!"
+
+    # Paimon speaking in third person (lowercase continuation) -> never alter!
+    text2, speaker2 = split_merged_speaker_prefix("Paimon thinks this chest looks shiny!", "")
+    assert speaker2 == ""
+    assert text2 == "Paimon thinks this chest looks shiny!"
+
+    # Already has a speaker -> untouched
+    text3, speaker3 = split_merged_speaker_prefix("Paimon Don't worry!", "Koshkin")
+    assert speaker3 == "Koshkin"
+    assert text3 == "Paimon Don't worry!"
+
+
+def test_text_tracker_suppresses_lowercase_ui_prompt_and_leading_delta_punct() -> None:
+    tracker = TextTracker(debounce_ms=150)
+    # 2-word all-lowercase UI toast without speaker/punctuation must be suppressed
+    assert tracker.should_play("obtain rewards", "", now=1.0) is None
+    assert tracker.flush(now=2.0) is None
+
+    # Stray leading period in a fuzzy delta chunk must be stripped
+    delta = TextTracker._extract_fuzzy_delta(
+        "The machine itself is still intact, but its power module is missing",
+        "The machine itself is still intact, but its power module is missing. With any luck, some miner didn't sneak it home.",
+    )
+    assert delta == "With any luck, some miner didn't sneak it home."

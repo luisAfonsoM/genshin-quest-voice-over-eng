@@ -73,6 +73,27 @@ def test_miniaudio_player_streams_raw_pcm_chunks() -> None:
         player.release()
 
 
+def test_miniaudio_player_does_not_drop_eof_when_queue_is_full(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression test: fast streams (e.g. ElevenLabs) filling pcm_queue must never lose EOF sentinel."""
+    pytest.importorskip("miniaudio")
+    monkeypatch.setattr(MiniAudioPlayer, "_BUFFER_MAX_CHUNKS", 2)
+    player = MiniAudioPlayer()
+    player.initialize()
+    try:
+        # 5x 40 ms silent 24 kHz PCM chunks (200 ms total) — exceeds _BUFFER_MAX_CHUNKS=2
+        chunk_bytes = b"\x00\x00" * 960
+        chunks = [
+            TTSResult(audio_data=chunk_bytes, format="pcm", sample_rate=24000, text="fast", is_final=(idx == 4))
+            for idx in range(5)
+        ]
+        start = time.monotonic()
+        player.play_stream(iter(chunks))
+        elapsed = time.monotonic() - start
+        assert elapsed < 2.0, f"Playback hung waiting for dropped EOF sentinel ({elapsed:.2f}s)"
+    finally:
+        player.release()
+
+
 class _FakeTTS(TextToSpeech):
     def __init__(self) -> None:
         self._init = True

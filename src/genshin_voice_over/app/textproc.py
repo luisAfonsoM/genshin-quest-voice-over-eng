@@ -22,6 +22,7 @@ _MISSING_SPACE_AFTER_PUNCT_RE = re.compile(r"([,;!?])([A-Za-z])")
 _SPACE_BEFORE_PUNCT_RE = re.compile(r"\s+([,;!?:])")
 _SPACE_BEFORE_SINGLE_DOT_RE = re.compile(r"\s+\.(?!\.)")
 _LEADING_BULLET_DASH_RE = re.compile(r"^[\-–]\s+")
+_LEADING_DELTA_PUNCT_RE = re.compile(r"^[.,;:]+\s+")
 # Safe English OCR glue fixes: "Remuria'strue" -> "Remuria's true", 'the"Symphony"' -> 'the "Symphony"',
 # and stray glowing-pixel speckles at line end ("depths..*" -> "depths...", "fate.*" -> "fate.").
 _POSSESSIVE_GLUE_RE = re.compile(r"([A-Za-z]'s)([a-z]{2,})")
@@ -202,6 +203,43 @@ class PlayRequest:
     speaker_title: str = ""
 
 
+def split_merged_speaker_prefix(
+    text: str,
+    speaker: str,
+    *,
+    known_speakers: tuple[str, ...] = ("Paimon",),
+) -> tuple[str, str]:
+    """Recover a speaker label that OCR merged onto the front of dialogue text.
+
+    Handles frames where e.g. ``"Paimon Don't worry, we'll get you out!"`` is
+    returned with an empty ``speaker``. Only splits when the next token begins
+    with an uppercase letter or quote so Paimon's third-person lines like
+    ``"Paimon thinks this is shiny!"`` are never altered.
+    """
+    if speaker or not text:
+        return text, speaker
+    stripped = text.strip()
+    for name in known_speakers:
+        prefix = f"{name} "
+        if stripped.startswith(prefix) and len(stripped) > len(prefix):
+            rest = stripped[len(prefix) :].lstrip()
+            if rest and (rest[0].isupper() or rest[0] in "\"'“‘*—"):
+                return rest, name
+    return text, speaker
+
+
+def _is_lowercase_ui_prompt(text: str) -> bool:
+    """Return True for short all-lowercase ASCII UI hints without punctuation (e.g. ``'obtain rewards'``)."""
+    stripped = text.strip()
+    if not stripped or not stripped[0].isascii() or not stripped[0].islower():
+        return False
+    if stripped != stripped.lower():
+        return False
+    if any(ch in _TERMINAL_PUNCT_CHARS for ch in stripped):
+        return False
+    return len(stripped.split()) <= 3
+
+
 class TextTracker:
     """维护已播放的累积文本状态，提供去重、变化检测与打字机防抖能力。
 
@@ -277,7 +315,7 @@ class TextTracker:
         if not earlier:
             return newer.strip()
         if newer.startswith(earlier):
-            return newer[len(earlier) :].strip()
+            return _LEADING_DELTA_PUNCT_RE.sub("", newer[len(earlier) :].strip())
         search_window = newer[: min(len(newer), len(earlier) + 12)]
         blocks = SequenceMatcher(None, earlier, search_window, autojunk=False).get_matching_blocks()
         cut = len(earlier)
@@ -293,7 +331,8 @@ class TextTracker:
                 cut = prev_space + 1
             elif next_space != -1 and (next_space - cut) <= 6:
                 cut = next_space + 1
-        return newer[cut:].strip()
+        delta = newer[cut:].strip()
+        return _LEADING_DELTA_PUNCT_RE.sub("", delta)
 
     @staticmethod
     def _find_locked_sentence_prefix(text: str) -> tuple[str, str] | None:
@@ -490,6 +529,9 @@ class TextTracker:
             return None
 
         if filter_ui_noise(cleaned) is None:
+            return None
+
+        if not speaker and _is_lowercase_ui_prompt(cleaned):
             return None
 
         if self._debounce_seconds <= 0.0:

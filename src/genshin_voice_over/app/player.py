@@ -534,8 +534,9 @@ class MiniAudioPlayer(AudioPlayer):
                 if not cancel.is_set():
                     decode_error.append(exc)
             finally:
-                with contextlib.suppress(queue.Full):
-                    pcm_queue.put_nowait(None)  # 哨兵：标记解码结束
+                # Block (polling cancel) until the EOF sentinel enters the queue; put_nowait()
+                # silently dropped EOF whenever a fast backend (e.g. ElevenLabs) filled pcm_queue.
+                _put_pcm(None)
 
         worker = threading.Thread(target=_decode_worker, daemon=True)
         worker.start()

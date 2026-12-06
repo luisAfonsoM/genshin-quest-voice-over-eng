@@ -231,6 +231,12 @@ def normalize_character_slug(name: str) -> str:
     return canonical_speaker_key(name)
 
 
+def _is_placeholder_speaker(speaker: str) -> bool:
+    """Return True for non-identifying mystery/symbol placeholders such as ``'???'`` or ``'...'``."""
+    canon = canonical_speaker_key(speaker)
+    return not canon or canon == "unknown"
+
+
 def _infer_chatterbox_voice_meta(voice_name: str) -> tuple[AgeGroup, tuple[VoiceArchetype, ...]]:
     """Infer age group and archetypes from a Chatterbox reference ``.wav`` filename."""
     lower = voice_name.lower()
@@ -511,7 +517,11 @@ class SpeakerVoiceRouter:
         失败，故在启动时统一清理，让这些说话人重新分配。
         """
         valid_voices = set(self._pool) | set(self._character_voices.values())
-        stale = [speaker for speaker, voice in self._mapping.items() if voice not in valid_voices]
+        stale = [
+            speaker
+            for speaker, voice in self._mapping.items()
+            if voice not in valid_voices or _is_placeholder_speaker(speaker)
+        ]
         for speaker in stale:
             logger.debug("Dropping stale voice mapping for speaker %s", speaker)
             self._mapping.pop(speaker, None)
@@ -553,7 +563,12 @@ class SpeakerVoiceRouter:
         Returns:
             音色解析结果。无说话人、音色池为空或功能关闭时返回默认音色。
         """
-        if not self._enabled or not speaker or (not self._pool and not self._character_voices):
+        if (
+            not self._enabled
+            or not speaker
+            or _is_placeholder_speaker(speaker)
+            or (not self._pool and not self._character_voices)
+        ):
             return VoiceAssignment(voice=self._default_voice, is_default=True)
 
         # Exact named-character clip (e.g. voices/chatterbox/characters/paimon.wav -> char/paimon)

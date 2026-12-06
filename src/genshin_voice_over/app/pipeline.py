@@ -16,7 +16,12 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from genshin_voice_over.app.player import MiniAudioPlayer, WinsoundPlayer
-from genshin_voice_over.app.textproc import PlayRequest, TextTracker, resolve_dialogue_text
+from genshin_voice_over.app.textproc import (
+    PlayRequest,
+    TextTracker,
+    resolve_dialogue_text,
+    split_merged_speaker_prefix,
+)
 from genshin_voice_over.app.voice_router import SpeakerVoiceRouter
 from genshin_voice_over.recognition.preprocess import crop_dialogue_band
 
@@ -686,10 +691,11 @@ class VoiceOverApp:
                 )
 
         step_start = time.perf_counter()
+        dialogue_text, speaker_name = split_merged_speaker_prefix(dialogue_text, recognition.speaker)
         # 说话人只旁路传递：朗读内容始终是 request.text，speaker 不进入 TTS
         request = self._tracker.should_play(
             dialogue_text,
-            recognition.speaker,
+            speaker_name,
             speaker_title=recognition.speaker_title,
         )
         track_elapsed = (time.perf_counter() - step_start) * 1000
