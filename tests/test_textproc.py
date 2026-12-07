@@ -379,3 +379,50 @@ def test_text_tracker_suppresses_lowercase_ui_prompt_and_leading_delta_punct() -
         "The machine itself is still intact, but its power module is missing. With any luck, some miner didn't sneak it home.",
     )
     assert delta == "With any luck, some miner didn't sneak it home."
+
+
+def test_pipeline_text_mask_skips_animated_bg_but_catches_new_subtitle_chars() -> None:
+    from genshin_voice_over.app.config import AppConfig
+    from genshin_voice_over.app.pipeline import VoiceOverApp
+
+    app = VoiceOverApp(AppConfig())
+    # Simulated downsampled 4K dialogue band (120x400 BGR) with static white text + gold speaker
+    f1 = np.full((120, 400, 3), 30, dtype=np.uint8)
+    f1[20:28, 160:220] = (40, 180, 230)  # gold speaker (BGR)
+    f1[60:72, 80:200] = (240, 240, 240)  # white subtitle line
+
+    m1 = app._extract_subtitle_mask(f1)
+    assert m1 is not None
+    assert app._frame_skipped(f1, m1, now=10.0) is False
+    app._last_frame = f1
+    app._last_text_mask = m1
+    app._last_text_mask_count = int(np.count_nonzero(m1))
+    app._last_ocr_ts = 10.0
+
+    # Animated 3D background (dark/mid-tone grass/water moving) while subtitle is static -> SKIP OCR!
+    f2 = f1.copy()
+    f2[0:18, :] = (90, 120, 70)
+    f2[80:115, :] = (110, 85, 60)
+    m2 = app._extract_subtitle_mask(f2)
+    assert app._frame_skipped(f2, m2, now=10.2) is True
+
+    # Periodic safety refresh after 1.2s -> must NOT skip!
+    assert app._frame_skipped(f2, m2, now=11.5) is False
+
+    # Typewriter appends a new white character block (+30 bright pixels) -> must NOT skip!
+    f3 = f2.copy()
+    f3[60:70, 205:211] = (245, 245, 245)
+    m3 = app._extract_subtitle_mask(f3)
+    assert app._frame_skipped(f3, m3, now=10.3) is False
+
+
+def test_frame_dumper_downscales_4k_frame_before_encoding() -> None:
+    import cv2
+
+    from genshin_voice_over.capture.debug import _MAX_DUMP_SIDE, FrameDumper
+
+    frame_4k = np.zeros((2160, 3840, 3), dtype=np.uint8)
+    encoded = FrameDumper._encode(cv2, frame_4k, ".png")
+    decoded = cv2.imdecode(np.frombuffer(encoded, dtype=np.uint8), cv2.IMREAD_COLOR)
+    assert decoded is not None
+    assert max(decoded.shape[:2]) == _MAX_DUMP_SIDE

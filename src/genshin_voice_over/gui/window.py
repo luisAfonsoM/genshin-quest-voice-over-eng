@@ -759,7 +759,9 @@ class MainWindow:
         关闭时由 _on_close 取消定时并摘除 Handler。
         """
         self._log_handler = TextLogHandler(lambda: self._log_text)
-        self._log_handler.setLevel(logging.DEBUG)
+        # Keep the GUI log panel at INFO+ even when Debug Log is enabled so 50k+ DEBUG
+        # per-frame lines go to debug.log on disk without burning Tk UI CPU.
+        self._log_handler.setLevel(logging.INFO)
         logging.getLogger().addHandler(self._log_handler)
         # 主线程定时轮询：约 100ms 批量刷新日志，避免跨线程调用 root.after
         self._poll_after_id: str | None = self._root.after(_LOG_POLL_MS, self._poll_logs)

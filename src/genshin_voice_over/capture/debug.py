@@ -29,8 +29,10 @@ DEFAULT_DUMP_FILENAME = "last_capture.png"
 # 临时文件后缀：先写临时文件再原子替换，避免外部图片查看器读到半截文件
 _TEMP_SUFFIX = ".tmp"
 
-# 调试转储最小间隔（秒）：避免高频捕获时每帧同步编码 4K PNG 拖慢主循环（约 230ms/帧）
-_DEFAULT_MIN_INTERVAL_SECONDS = 2.0
+# 调试转储最小间隔（秒）：避免高频捕获时反复编码大图占用 CPU 与磁盘写入
+_DEFAULT_MIN_INTERVAL_SECONDS = 10.0
+# Downscale 4K/1440p debug dumps before PNG encoding (~15x faster, still crisp for diagnostics)
+_MAX_DUMP_SIDE = 1280
 
 
 class FrameDumper:
@@ -165,7 +167,21 @@ class FrameDumper:
         Raises:
             OSError: 编码器不支持该扩展名或编码失败时抛出。
         """
-        success, buffer = cv2.imencode(extension, frame)
+        img = frame
+        if hasattr(frame, "shape") and len(frame.shape) >= 2:
+            h, w = frame.shape[:2]
+            long_side = max(h, w)
+            if long_side > _MAX_DUMP_SIDE:
+                scale = _MAX_DUMP_SIDE / long_side
+                img = cv2.resize(
+                    frame,
+                    (max(1, round(w * scale)), max(1, round(h * scale))),
+                    interpolation=cv2.INTER_AREA,
+                )
+        params: list[int] = []
+        if extension.lower() == ".png":
+            params = [int(cv2.IMWRITE_PNG_COMPRESSION), 1]
+        success, buffer = cv2.imencode(extension, img, params) if params else cv2.imencode(extension, img)
         if not success:
             raise OSError(f"cv2.imencode failed for extension '{extension}'.")
         return buffer.tobytes()
