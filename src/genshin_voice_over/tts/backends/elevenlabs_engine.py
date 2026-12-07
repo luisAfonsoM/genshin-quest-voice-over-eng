@@ -132,7 +132,7 @@ class ElevenLabsTTSEngine(TextToSpeech):
         self._initialized = False
 
     def _discover_account_voices(self) -> dict[str, str]:
-        """Fetch custom/cloned voices on the account as ``char/<slug> -> voice_id``."""
+        """Fetch custom/cloned voices as ``char/<slug>`` or ``fantasy/<slot> -> voice_id``."""
         req = urllib.request.Request(
             f"https://{ELEVENLABS_API_HOST}/v1/voices",
             headers={"xi-api-key": self._api_key, "Accept": "application/json"},
@@ -152,9 +152,14 @@ class ElevenLabsTTSEngine(TextToSpeech):
             if not voice_id or not name:
                 continue
             if category in ("cloned", "generated", "professional"):
-                slug = _character_slug(name)
-                if slug:
-                    discovered[f"char/{slug}"] = voice_id
+                if name.lower().startswith("fantasy - "):
+                    slot = re.sub(r"[^a-z0-9_]+", "_", name[len("fantasy - ") :].strip().lower()).strip("_")
+                    if slot:
+                        discovered[f"fantasy/{slot}"] = voice_id
+                else:
+                    slug = _character_slug(name)
+                    if slug:
+                        discovered[f"char/{slug}"] = voice_id
         return discovered
 
     def initialize(self, config: TTSConfig) -> bool:
@@ -222,7 +227,7 @@ class ElevenLabsTTSEngine(TextToSpeech):
 
     def _stream_pcm(self, text: str, voice: str | None) -> Iterator[bytes]:
         voice_key, voice_id = self._resolve_voice_id(voice)
-        payload = self._build_payload(text, is_cloned=voice_key.startswith("char/"))
+        payload = self._build_payload(text, is_cloned=voice_key.startswith(("char/", "fantasy/")))
         path = (
             f"/v1/text-to-speech/{urllib.parse.quote(voice_id, safe='')}/stream"
             f"?output_format=pcm_{ELEVENLABS_SAMPLE_RATE}"

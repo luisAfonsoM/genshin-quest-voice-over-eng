@@ -121,6 +121,8 @@ def test_router_routes_paimon_to_cloned_voice_and_npcs_to_curated_pool(tmp_path:
         patch("genshin_voice_over.app.voice_router.load_voice_map", return_value={}),
         patch("genshin_voice_over.app.voice_router.save_voice_map"),
         patch("genshin_voice_over.app.voice_router.load_gender_overrides", return_value={}),
+        patch("genshin_voice_over.app.character_caster.load_character_profiles", return_value={}),
+        patch("genshin_voice_over.app.character_caster.save_character_profiles"),
     ):
         router = SpeakerVoiceRouter(
             default_voice="el_sarah",
@@ -157,3 +159,36 @@ def test_router_never_persists_placeholder_speakers() -> None:
     assert mystery.voice == "el_sarah"
     assert mystery.is_default is True
     assert not save_mock.called
+
+
+def test_router_routes_fantasy_creatures_and_keeps_them_out_of_human_pool() -> None:
+    available = [
+        *ELEVENLABS_PREMADE_VOICES.keys(),
+        "char/paimon",
+        "fantasy/male_adult_beast_bear",
+        "fantasy/male_adult_dwarf_folk",
+        "fantasy/female_adult_dwarf_folk",
+        "fantasy/male_adult_automaton_meka",
+    ]
+    with (
+        patch("genshin_voice_over.app.voice_router.load_voice_map", return_value={}),
+        patch("genshin_voice_over.app.voice_router.save_voice_map"),
+        patch("genshin_voice_over.app.voice_router.load_gender_overrides", return_value={}),
+        patch("genshin_voice_over.app.character_caster.load_character_profiles", return_value={}),
+        patch("genshin_voice_over.app.character_caster.save_character_profiles"),
+    ):
+        router = SpeakerVoiceRouter(
+            default_voice="el_sarah",
+            available_voices=available,
+            backend="elevenlabs",
+            vision_casting=False,
+        )
+        bear = router.resolve("Old Grizzly Bear")
+        domovoy = router.resolve("Trapped Domovoy")
+        meka = router.resolve("Clockwork Meka Unit 04")
+        human = router.resolve("Monsieur Os")
+
+    assert bear.voice == "fantasy/male_adult_beast_bear"
+    assert domovoy.voice in ("fantasy/male_adult_dwarf_folk", "fantasy/female_adult_dwarf_folk")
+    assert meka.voice == "fantasy/male_adult_automaton_meka"
+    assert not human.voice.startswith("fantasy/")

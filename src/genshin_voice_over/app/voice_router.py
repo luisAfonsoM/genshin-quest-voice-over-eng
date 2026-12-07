@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from genshin_voice_over.app.character_caster import (
+    FANTASY_ARCHETYPES,
     AgeGroup,
     CharacterProfile,
     VoiceArchetype,
@@ -264,6 +265,17 @@ def _infer_chatterbox_voice_meta(voice_name: str) -> tuple[AgeGroup, tuple[Voice
         archetypes.append(VoiceArchetype.WARM)
     if any(tok in lower for tok in ("calm", "lewis", "daniel", "soft")):
         archetypes.append(VoiceArchetype.CALM)
+    # Non-human / fantasy archetypes
+    if any(tok in lower for tok in ("beast", "bear", "dragon")):
+        archetypes.append(VoiceArchetype.BEAST)
+    if any(tok in lower for tok in ("dwarf", "domovoy", "gnome")):
+        archetypes.append(VoiceArchetype.DWARF)
+    if any(tok in lower for tok in ("sprite", "critter", "fairy", "aranara", "melusine")):
+        archetypes.append(VoiceArchetype.SPRITE)
+    if any(tok in lower for tok in ("automaton", "meka", "robot", "construct")):
+        archetypes.append(VoiceArchetype.AUTOMATON)
+    if any(tok in lower for tok in ("ominous", "abyss", "wraith", "spirit")):
+        archetypes.append(VoiceArchetype.OMINOUS)
     return age, tuple(archetypes)
 
 
@@ -373,14 +385,17 @@ class SpeakerVoiceRouter:
         self._archetypes: dict[str, tuple[VoiceArchetype, ...]] = {
             entry.voice: entry.archetypes for entry in all_curated
         }
-        if backend in ("chatterbox", "qwen"):
+        if backend in ("chatterbox", "qwen", "elevenlabs"):
             from genshin_voice_over.tts.backends.chatterbox_engine import infer_chatterbox_voice_gender
 
             for voice_name in self._pool:
-                inferred_g = infer_chatterbox_voice_gender(voice_name)
+                if backend == "elevenlabs" and not voice_name.startswith("fantasy/"):
+                    continue
+                stem = voice_name[len("fantasy/") :] if voice_name.startswith("fantasy/") else voice_name
+                inferred_g = infer_chatterbox_voice_gender(stem)
                 if inferred_g is not None:
                     self._genders[voice_name] = inferred_g
-                age, archetypes = _infer_chatterbox_voice_meta(voice_name)
+                age, archetypes = _infer_chatterbox_voice_meta(stem)
                 self._ages[voice_name] = age
                 self._archetypes[voice_name] = archetypes
         self._gender_overrides = load_gender_overrides()
@@ -465,6 +480,8 @@ class SpeakerVoiceRouter:
             if available_voices:
                 available = set(available_voices)
                 candidates = [v for v in candidates if v in available]
+                fantasy_voices = [v for v in available_voices if v.startswith("fantasy/") and v != default_voice]
+                candidates.extend(fantasy_voices)
             if not candidates:
                 logger.warning(
                     "No usable ElevenLabs voice in pool (default=%s, available=%d); speaker voice switching disabled.",
@@ -698,13 +715,29 @@ class SpeakerVoiceRouter:
                 return candidate
         return candidates[start]
 
+    def _is_fantasy_voice(self, voice: str) -> bool:
+        return any(arch in FANTASY_ARCHETYPES for arch in self._archetypes.get(voice, ()))
+
     def _assign(self, speaker: str, profile: CharacterProfile, mapping: dict[str, str]) -> str:
-        """Select the best matching voice by gender -> age_group -> archetype -> unused slot."""
+        """Select the best matching voice: fantasy archetype -> gender/age/archetype -> unused human slot."""
+        # Tier 0: Non-human / fantasy archetypes (bear, dwarf, sprite, automaton, ominous)
+        # take priority over generic human age pools so a short dwarf never gets cast as a human child.
+        if profile.archetype in FANTASY_ARCHETYPES:
+            fantasy_matches = [v for v in self._pool if profile.archetype in self._archetypes.get(v, ())]
+            if fantasy_matches:
+                if profile.gender is not None:
+                    same_gender = [v for v in fantasy_matches if self._genders.get(v) is profile.gender]
+                    if same_gender:
+                        return self._pick_from(speaker, same_gender, mapping)
+                return self._pick_from(speaker, fantasy_matches, mapping)
+
         gender_pool = self._pool_for(profile.gender)
+        # Keep bespoke fantasy voices (bear/robot/dwarf) out of generic human NPC pools
+        human_pool = [v for v in gender_pool if not self._is_fantasy_voice(v)] or gender_pool
 
         # Tier 1: Exact age_group (especially critical for CHILD / ELDER!) + archetype match
         if profile.age_group is not None:
-            age_pool = [v for v in gender_pool if self._ages.get(v) is profile.age_group]
+            age_pool = [v for v in human_pool if self._ages.get(v) is profile.age_group]
             if age_pool:
                 if profile.archetype is not None:
                     exact = [v for v in age_pool if profile.archetype in self._archetypes.get(v, ())]
@@ -712,18 +745,18 @@ class SpeakerVoiceRouter:
                         return self._pick_from(speaker, exact, mapping)
                 return self._pick_from(speaker, age_pool, mapping)
 
-        # Tier 2: Archetype match within gender pool (preferring unused voices)
+        # Tier 2: Archetype match within human gender pool (preferring unused voices)
         if profile.archetype is not None:
-            arch_pool = [v for v in gender_pool if profile.archetype in self._archetypes.get(v, ())]
+            arch_pool = [v for v in human_pool if profile.archetype in self._archetypes.get(v, ())]
             if arch_pool:
                 used = set(mapping.values())
                 if any(v not in used for v in arch_pool):
                     return self._pick_from(speaker, arch_pool, mapping)
 
-        # Tier 3: Any unused gender-matched voice (avoiding child voices for non-child adults if possible)
+        # Tier 3: Any unused gender-matched human voice (avoiding child voices for adults/elders)
         if profile.age_group in (AgeGroup.ADULT, AgeGroup.ELDER):
-            non_child = [v for v in gender_pool if self._ages.get(v) is not AgeGroup.CHILD]
+            non_child = [v for v in human_pool if self._ages.get(v) is not AgeGroup.CHILD]
             if non_child:
                 return self._pick_from(speaker, non_child, mapping)
 
-        return self._pick_from(speaker, gender_pool, mapping)
+        return self._pick_from(speaker, human_pool, mapping)

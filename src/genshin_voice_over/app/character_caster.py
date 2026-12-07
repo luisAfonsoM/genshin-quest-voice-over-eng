@@ -74,6 +74,23 @@ class VoiceArchetype(Enum):
     SCHOLAR = "scholar"
     GRUFF = "gruff"
     CALM = "calm"
+    # Non-human / fantasy archetypes (matched before generic human pools)
+    BEAST = "beast"
+    DWARF = "dwarf"
+    SPRITE = "sprite"
+    AUTOMATON = "automaton"
+    OMINOUS = "ominous"
+
+
+FANTASY_ARCHETYPES: frozenset[VoiceArchetype] = frozenset(
+    {
+        VoiceArchetype.BEAST,
+        VoiceArchetype.DWARF,
+        VoiceArchetype.SPRITE,
+        VoiceArchetype.AUTOMATON,
+        VoiceArchetype.OMINOUS,
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -178,6 +195,26 @@ _SCHOLAR_CUE_RE = re.compile(
     r"\b(?:professor|researcher|scholar|sage|archivist|doctor|librarian|alchemist|scribe)\b",
     re.IGNORECASE,
 )
+_BEAST_CUE_RE = re.compile(
+    r"\b(?:bear|grizzly|wolf|lion|tiger|dragon|vishap|saurian|boar|beast|hound|fox|cat|dog|owl|crow|bird)\b",
+    re.IGNORECASE,
+)
+_DWARF_CUE_RE = re.compile(
+    r"\b(?:dwarf|dwarven|domovoy|gnome|kobold|goblin|miner\s+folk)\b",
+    re.IGNORECASE,
+)
+_SPRITE_CUE_RE = re.compile(
+    r"\b(?:aranara|melusine|pari|seelie|sprite|fairy|pixie|imp|wisp|critter|slime|fungi|mushroom)\b",
+    re.IGNORECASE,
+)
+_AUTOMATON_CUE_RE = re.compile(
+    r"\b(?:meka|automaton|clockwork|robot|construct|golem|unit\s+\d+|karkata|seymour|ruin\s+guard|machine)\b",
+    re.IGNORECASE,
+)
+_OMINOUS_CUE_RE = re.compile(
+    r"\b(?:abyss|lector|herald|specter|phantom|wraith|shadow|ancient\s+voice|ominous|demon|curse|evil\s+spirit)\b",
+    re.IGNORECASE,
+)
 
 _VISION_PROMPT = """You are casting a voice actor for an unvoiced RPG dialogue line in Genshin Impact.
 Look at the game screenshot and the speaker metadata below to identify the character who is CURRENTLY SPEAKING.
@@ -190,14 +227,22 @@ Return ONLY a valid JSON object with these exact keys:
 {{
   "gender": "female" | "male" | "unknown",
   "age_group": "child" | "young" | "adult" | "elder",
-  "archetype": "bright" | "warm" | "noble" | "soldier" | "scholar" | "gruff" | "calm" | "neutral",
+  "archetype": "bright" | "warm" | "noble" | "soldier" | "scholar" | "gruff" | "calm" | "neutral" | "beast" | "dwarf" | "sprite" | "automaton" | "ominous",
   "confidence": 0.0 to 1.0
 }}
 
 Guidelines:
-- Use visual appearance (character model height/proportions, child vs adult vs elderly face/hair, outfit/uniform) combined with the name, title, and tone of the dialogue.
-- Choose "child" ONLY if the speaker clearly looks like a small child or is named/written as a child.
-- Choose "elder" if the speaker looks elderly (grey/white hair, wrinkles, stooped posture, Granny/Grandpa/Elder).
+- Use visual appearance (character model, species/creature type, face/hair, outfit/uniform) combined with the name, title, and tone of the dialogue.
+- NON-HUMAN / FANTASY CREATURES (check these FIRST before assuming human age!):
+  - "dwarf": short stout fantasy folk, Domovoy, miners/gnomes with stout proportions (do NOT classify adult/young dwarfs or Domovoy as "child" just because they are short!).
+  - "beast": talking bears, dragons, wolves, Saurians, large talking animals or beasts.
+  - "sprite": tiny whimsical magical creatures (Aranara, Melusines, Pari, fairies, floating critters).
+  - "automaton": robots, clockwork meka, mechanical constructs, synthetic AI voices.
+  - "ominous": dark ancient spirits, Abyss monsters, ghostly/sinister disembodied entities.
+- For human characters:
+  - Choose "child" ONLY if the speaker clearly looks like a human child or is named/written as a child.
+  - Choose "elder" if the speaker looks elderly (grey/white hair, wrinkles, stooped posture, Granny/Grandpa/Elder).
+- Pay attention to gendered pronouns or titles in the name/dialogue ("he/his/Mr." -> male, "she/her/Ms." -> female).
 - If multiple characters are visible or the speaker is off-screen/ambiguous, rely on name/title/dialogue and lower "confidence".
 """
 
@@ -318,7 +363,17 @@ def infer_profile_from_text(
         archetype = VoiceArchetype.WARM
 
     if archetype is None:
-        if _SOLDIER_CUE_RE.search(combined_meta):
+        if _AUTOMATON_CUE_RE.search(combined_meta):
+            archetype = VoiceArchetype.AUTOMATON
+        elif _BEAST_CUE_RE.search(combined_meta):
+            archetype = VoiceArchetype.BEAST
+        elif _DWARF_CUE_RE.search(combined_meta):
+            archetype = VoiceArchetype.DWARF
+        elif _SPRITE_CUE_RE.search(combined_meta):
+            archetype = VoiceArchetype.SPRITE
+        elif _OMINOUS_CUE_RE.search(combined_meta):
+            archetype = VoiceArchetype.OMINOUS
+        elif _SOLDIER_CUE_RE.search(combined_meta):
             archetype = VoiceArchetype.SOLDIER
         elif _NOBLE_CUE_RE.search(combined_meta) or _NOBLE_CUE_RE.search(dialogue):
             archetype = VoiceArchetype.NOBLE
