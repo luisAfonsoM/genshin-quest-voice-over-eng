@@ -192,3 +192,51 @@ def test_router_routes_fantasy_creatures_and_keeps_them_out_of_human_pool() -> N
     assert domovoy.voice in ("fantasy/male_adult_dwarf_folk", "fantasy/female_adult_dwarf_folk")
     assert meka.voice == "fantasy/male_adult_automaton_meka"
     assert not human.voice.startswith("fantasy/")
+
+
+def test_vision_json_unwraps_list_and_blocks_offscreen_beast_hallucination() -> None:
+    import numpy as np
+
+    from genshin_voice_over.app.character_caster import _extract_json_object, classify_with_gemini_vision
+
+    unwrapped = _extract_json_object('[{"gender": "female", "age_group": "child", "archetype": "noble"}]')
+    assert unwrapped == {"gender": "female", "age_group": "child", "archetype": "noble"}
+
+    fake_resp = MagicMock()
+    fake_resp.read.return_value = json.dumps(
+        {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": json.dumps(
+                                    [
+                                        {
+                                            "visual_notes": "Speaker not clearly visible in scenery pan",
+                                            "speaker_visible": False,
+                                            "gender": "male",
+                                            "age_group": "adult",
+                                            "archetype": "beast",
+                                            "confidence": 0.95,
+                                        }
+                                    ]
+                                )
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+    ).encode("utf-8")
+    fake_resp.__enter__.return_value = fake_resp
+
+    with (
+        patch("genshin_voice_over.app.character_caster.load_env_setting", return_value="fake-gemini-key"),
+        patch("urllib.request.urlopen", return_value=fake_resp),
+    ):
+        prof = classify_with_gemini_vision(np.zeros((64, 64, 3), dtype=np.uint8), "Thrud")
+
+    assert prof is not None
+    assert prof.archetype is None
+    assert prof.confidence <= 0.45

@@ -50,7 +50,7 @@ def canonical_speaker_key(name: str) -> str:
 
 
 _GEMINI_TIMEOUT_SECONDS = 8.0
-_VISION_MAX_SIDE = 768
+_VISION_MAX_SIDE = 1280
 _VISION_MIN_CONFIDENCE = 0.55
 
 
@@ -217,33 +217,35 @@ _OMINOUS_CUE_RE = re.compile(
 )
 
 _VISION_PROMPT = """You are casting a voice actor for an unvoiced RPG dialogue line in Genshin Impact.
-Look at the game screenshot and the speaker metadata below to identify the character who is CURRENTLY SPEAKING.
+Look CAREFULLY at the game screenshot to identify the character who is CURRENTLY SPEAKING.
 
 Speaker Name: {speaker}
 Speaker Title: {title}
 Dialogue Line: {dialogue}
 
-Return ONLY a valid JSON object with these exact keys:
+Rules for identifying the speaking character:
+- IGNORE the Traveler (blonde anime protagonist in white/gold outfit) and Paimon (small floating white-haired fairy with a dark starry cape), UNLESS Speaker Name is literally Paimon or Traveler.
+- Identify the OTHER character on screen who is speaking, and FIRST describe their exact visual appearance in `visual_notes` (species, hair color/style, crown/outfit/armor, gender presentation, apparent age).
+- Do NOT guess gender or species from an unusual/foreign name alone if the character is visible on screen!
+- If the speaking character is NOT clearly visible on screen (e.g. a scenery shot, empty room, or off-camera voice), set `speaker_visible` to false and lower `confidence` (<= 0.45).
+- Choose a non-human archetype ONLY when the visible speaker CLEARLY IS that creature (never for humanoid anime/elf characters):
+  - "beast": ONLY actual animals or monsters (bears, dragons, wolves, Saurians, cats, dogs, birds) — NEVER humanoid characters.
+  - "dwarf": ONLY stout bearded/folk dwarfs or Domovoy miners (NOT small anime girls or elf princesses).
+  - "sprite": tiny non-human magical spirits (Aranara, Melusines, Pari, floating critters).
+  - "automaton": visible robots, clockwork meka, mechanical constructs.
+  - "ominous": dark ancient spirits, Abyssal monsters, ghostly/sinister disembodied entities.
+- For humanoid/anime/elf characters (including small royal/pointed-ear characters), choose the best human archetype ("noble", "bright", "warm", "calm", "scholar", "soldier", "gruff", "neutral") plus accurate `gender` and `age_group` ("child", "young", "adult", "elder").
+- Pay attention to gendered pronouns or titles in name/dialogue ("he/his/Mr." -> male, "she/her/Ms./Princess" -> female).
+
+Return ONLY a single valid JSON object with these exact keys in this order:
 {{
+  "visual_notes": "1 short sentence describing the speaking character visible in the screenshot (or 'Speaker not clearly visible')",
+  "speaker_visible": true,
   "gender": "female" | "male" | "unknown",
   "age_group": "child" | "young" | "adult" | "elder",
   "archetype": "bright" | "warm" | "noble" | "soldier" | "scholar" | "gruff" | "calm" | "neutral" | "beast" | "dwarf" | "sprite" | "automaton" | "ominous",
   "confidence": 0.0 to 1.0
 }}
-
-Guidelines:
-- Use visual appearance (character model, species/creature type, face/hair, outfit/uniform) combined with the name, title, and tone of the dialogue.
-- NON-HUMAN / FANTASY CREATURES (check these FIRST before assuming human age!):
-  - "dwarf": short stout fantasy folk, Domovoy, miners/gnomes with stout proportions (do NOT classify adult/young dwarfs or Domovoy as "child" just because they are short!).
-  - "beast": talking bears, dragons, wolves, Saurians, large talking animals or beasts.
-  - "sprite": tiny whimsical magical creatures (Aranara, Melusines, Pari, fairies, floating critters).
-  - "automaton": robots, clockwork meka, mechanical constructs, synthetic AI voices.
-  - "ominous": dark ancient spirits, Abyss monsters, ghostly/sinister disembodied entities.
-- For human characters:
-  - Choose "child" ONLY if the speaker clearly looks like a human child or is named/written as a child.
-  - Choose "elder" if the speaker looks elderly (grey/white hair, wrinkles, stooped posture, Granny/Grandpa/Elder).
-- Pay attention to gendered pronouns or titles in the name/dialogue ("he/his/Mr." -> male, "she/her/Ms." -> female).
-- If multiple characters are visible or the speaker is off-screen/ambiguous, rely on name/title/dialogue and lower "confidence".
 """
 
 
@@ -406,7 +408,7 @@ def _encode_frame_jpeg_b64(frame: Any) -> str | None:
         scale = _VISION_MAX_SIDE / long_side
         img = cv2.resize(frame, (max(1, round(w * scale)), max(1, round(h * scale))), interpolation=cv2.INTER_AREA)
 
-    ok, encoded = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+    ok, encoded = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
     if not ok:
         return None
     return base64.b64encode(encoded.tobytes()).decode("ascii")
@@ -419,6 +421,8 @@ def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
         text = re.sub(r"\s*```$", "", text)
     try:
         obj = json.loads(text)
+        if isinstance(obj, list) and obj and isinstance(obj[0], dict):
+            return obj[0]
         return obj if isinstance(obj, dict) else None
     except json.JSONDecodeError:
         match = re.search(r"\{.*\}", text, re.DOTALL)
@@ -505,10 +509,28 @@ def classify_with_gemini_vision(
 
     raw_conf = parsed.get("confidence", 0.0)
     confidence = float(raw_conf) if isinstance(raw_conf, (int, float)) else 0.0
+    speaker_visible = parsed.get("speaker_visible", True)
+    visual_notes = str(parsed.get("visual_notes") or "").strip()
+    archetype = _parse_enum(VoiceArchetype, parsed.get("archetype"))
+
+    # Guard against hallucinated creature voices when the speaker wasn't actually visible on screen
+    if speaker_visible is False:
+        confidence = min(confidence, 0.45)
+        if archetype in FANTASY_ARCHETYPES:
+            archetype = None
+
+    if visual_notes:
+        logger.info(
+            "Gemini Vision notes for '%s' (visible=%s, conf=%.2f): %s",
+            speaker,
+            speaker_visible,
+            confidence,
+            visual_notes[:180],
+        )
     return CharacterProfile(
         gender=_parse_enum(SpeakerGender, parsed.get("gender")),
         age_group=_parse_enum(AgeGroup, parsed.get("age_group")),
-        archetype=_parse_enum(VoiceArchetype, parsed.get("archetype")),
+        archetype=archetype,
         confidence=confidence,
         source="gemini-vision",
     )
