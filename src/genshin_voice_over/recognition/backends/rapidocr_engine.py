@@ -128,9 +128,17 @@ class RapidOCREngine(TextRecognizer):
             # 自定义模型根目录：同时作用于检测/分类/识别三套模型
             params["Global.model_root_dir"] = config.model_dir
         if config.use_gpu:
-            # onnxruntime CUDA 加速（需安装 onnxruntime-gpu）
+            # Preload pip-installed NVIDIA CUDA/cuDNN wheels on Windows so onnxruntime-gpu
+            # activates CUDAExecutionProvider without requiring a system-wide CUDA Toolkit.
+            try:
+                import onnxruntime as _ort
+
+                if hasattr(_ort, "preload_dlls"):
+                    _ort.preload_dlls(cuda=True, cudnn=True)
+            except Exception:  # noqa: BLE001 - best-effort preload; ORT falls back cleanly if unavailable
+                logger.debug("onnxruntime.preload_dlls skipped or failed.")
             params["EngineConfig.onnxruntime.use_cuda"] = True
-        elif config.max_inference_threads is not None and config.max_inference_threads > 0:
+        if config.max_inference_threads is not None and config.max_inference_threads > 0:
             # 限制 onnxruntime CPU 线程池大小：默认 -1 会用满全部物理核，
             # 推理瞬间与游戏爆发式抢核导致卡顿；设为较小值可为游戏让出 CPU 核
             params["EngineConfig.onnxruntime.intra_op_num_threads"] = config.max_inference_threads

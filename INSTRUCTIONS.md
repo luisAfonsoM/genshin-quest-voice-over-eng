@@ -27,6 +27,15 @@ uv sync --extra capture --extra ocr-rapid --extra tts-online --extra tts-kokoro 
 uv run python gui.py
 ```
 
+*(Optional — GPU-accelerated OCR for NVIDIA RTX GPUs: cuts RapidOCR latency ~3× and lowers CPU usage to ~1–3%:)*
+```powershell
+uv pip uninstall onnxruntime
+uv pip install "onnxruntime-gpu>=1.32.0" nvidia-cublas nvidia-cuda-runtime nvidia-cufft nvidia-cuda-nvrtc nvidia-nvjitlink nvidia-cudnn-cu13
+# Launch with --no-sync (or .venv\Scripts\python.exe gui.py) so uv keeps onnxruntime-gpu installed,
+# and toggle "GPU Acceleration" ON inside the GUI:
+uv run --no-sync python gui.py
+```
+
 ---
 
 ## 2. Choose Your TTS Backend
