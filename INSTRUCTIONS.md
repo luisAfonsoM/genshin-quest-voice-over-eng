@@ -36,6 +36,13 @@ uv pip install "onnxruntime-gpu>=1.32.0" nvidia-cublas nvidia-cuda-runtime nvidi
 uv run --no-sync python gui.py
 ```
 
+### 1-Click Windows Launcher (Recommended)
+- Double-click **`launch_gui.bat`** in the repo folder, **or** build a native icon-embedded **`GenshinQuestVoiceOver.exe`** you can pin to your Taskbar / Start Menu:
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File scripts\build_launcher.ps1
+  ```
+  *(Launches directly from `.venv` with no console window and never triggers `uv sync`, so `onnxruntime-gpu` stays intact and `git pull` updates take effect immediately.)*
+
 ---
 
 ## 2. Choose Your TTS Backend
