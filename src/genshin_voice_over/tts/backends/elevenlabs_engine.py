@@ -131,20 +131,63 @@ class ElevenLabsTTSEngine(TextToSpeech):
         self._voices: list[str] = []
         self._initialized = False
 
+    @staticmethod
+    def _custom_voices_cache_path() -> Path:
+        return get_app_dir() / "elevenlabs-voices-cache.json"
+
+    def _load_cached_custom_voices(self) -> dict[str, str]:
+        path = self._custom_voices_cache_path()
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        return {str(k): str(v) for k, v in raw.items() if isinstance(k, str) and isinstance(v, str) and v}
+
+    def _save_cached_custom_voices(self, voices: dict[str, str]) -> None:
+        if not voices:
+            return
+        path = self._custom_voices_cache_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(voices, indent=2, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            pass
+
     def _discover_account_voices(self) -> dict[str, str]:
-        """Fetch custom/cloned voices as ``char/<slug>`` or ``fantasy/<slot> -> voice_id``."""
+        """Fetch custom/cloned voices as ``char/<slug>`` or ``fantasy/<slot> -> voice_id``.
+
+        Retries once on transient errors and falls back to the local disk cache so a brief
+        network hiccup on Start never drops ``char/paimon`` for the whole session.
+        """
         req = urllib.request.Request(
             f"https://{ELEVENLABS_API_HOST}/v1/voices",
             headers={"xi-api-key": self._api_key, "Accept": "application/json"},
         )
-        discovered: dict[str, str] = {}
-        try:
-            with urllib.request.urlopen(req, timeout=15.0) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
-            logger.debug("ElevenLabs /v1/voices discovery skipped (%s); using premade voice map.", exc)
-            return discovered
+        data: dict[str, Any] | None = None
+        last_exc: Exception | None = None
+        for _attempt in range(2):
+            try:
+                with urllib.request.urlopen(req, timeout=15.0) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                break
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+                last_exc = exc
 
+        if data is None:
+            cached = self._load_cached_custom_voices()
+            if cached:
+                logger.warning(
+                    "ElevenLabs /v1/voices unreachable (%s); loaded %d cached custom voice(s).",
+                    last_exc,
+                    len(cached),
+                )
+            else:
+                logger.debug("ElevenLabs /v1/voices discovery skipped (%s); using premade voice map.", last_exc)
+            return cached
+
+        discovered: dict[str, str] = {}
         for item in data.get("voices") or []:
             voice_id = str(item.get("voice_id") or "").strip()
             name = str(item.get("name") or "").strip()
@@ -160,6 +203,7 @@ class ElevenLabsTTSEngine(TextToSpeech):
                     slug = _character_slug(name)
                     if slug:
                         discovered[f"char/{slug}"] = voice_id
+        self._save_cached_custom_voices(discovered)
         return discovered
 
     def initialize(self, config: TTSConfig) -> bool:

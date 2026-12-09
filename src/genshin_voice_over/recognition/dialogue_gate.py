@@ -287,6 +287,26 @@ def _center_y(box: RecognitionBox) -> float:
     return (min(ys) + max(ys)) / 2.0
 
 
+def _looks_like_speaker_name(text: str) -> bool:
+    """Return False for gold-tinted dialogue sentence fragments masquerading as speaker names.
+
+    Prevents yellow-highlighted lore keywords or warm-lit subtitle lines (e.g.
+    ``"killed from the front."`` or ``"the light of a Luminous Lamp Crystal..."``)
+    from hijacking ``SPEAKER_NAME`` and overriding Paimon or another speaker.
+    """
+    stripped = text.strip()
+    if not stripped:
+        return False
+    # Real English speaker names never start with a lowercase letter
+    if stripped[0].isascii() and stripped[0].islower():
+        return False
+    words = stripped.split()
+    if len(words) > 5 or len(stripped) > 40:
+        return False
+    # Sentence-ending period/ellipsis/comma on a multi-word phrase indicates dialogue, not a name
+    return not (len(words) >= 3 and stripped[-1] in ".…,;")
+
+
 def _is_gold(visual: BoxVisual, config: DialogueGateConfig) -> bool:
     """判断文字主色是否为金色（说话人名字/头衔的特征色）。
 
@@ -594,11 +614,13 @@ def _classify_with_visuals(
         cy = vertical.to_frame_ratio(geometry.center_y_ratio)
         if cy is not None and cy <= config.top_hud_cy_max:
             continue
-        if visual is not None and _is_gold(visual, config):
-            # 视口位置未知时无从校验收听窗口，仍按说话人候选处理：
-            # 手动选区本就是用户圈定的对白区，且横向窗口已先行过滤。
-            if cy is None or config.speaker_cy_min <= cy <= config.speaker_cy_max:
-                speaker_indices.append(index)
+        if (
+            visual is not None
+            and _is_gold(visual, config)
+            and (cy is None or config.speaker_cy_min <= cy <= config.speaker_cy_max)
+            and _looks_like_speaker_name(box.text)
+        ):
+            speaker_indices.append(index)
             continue
         # 取色失败时无法确认文字确为白色，保守判为噪声：
         # 宁可漏读一句，也不要把说话人名字当对白朗读出来。

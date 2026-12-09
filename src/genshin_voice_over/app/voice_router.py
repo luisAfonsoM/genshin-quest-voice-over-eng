@@ -82,6 +82,22 @@ def _max_fuzzy_speaker_distance(key: str) -> int:
     return 2
 
 
+def _max_fuzzy_character_distance(slug: str) -> int:
+    """Slightly wider fuzzy tolerance for exact named-character clips (e.g. ``char/paimon``).
+
+    Catches 2-char OCR glitches on glowing gold banners (``Pairnon``, ``Ralmon``,
+    ``Paim0n``, ``Palmn``) without risking cross-speaker collisions in the small ``char/*`` map.
+    """
+    if len(slug) < 4:
+        return 0
+    if len(slug) < 6:
+        return 1
+    return 2
+
+
+_SPEAKER_NOISE_EDGE_CHARS = " \t\r\n&!-:;,.~*_|/\\'`\"•·▪▸►"
+
+
 @dataclass(frozen=True)
 class CuratedVoice:
     """内置精选音色条目。
@@ -593,20 +609,29 @@ class SpeakerVoiceRouter:
         char_slug = normalize_character_slug(speaker)
         exact_voice = self._character_voices.get(char_slug)
         if exact_voice is None and char_slug:
-            max_dist = _max_fuzzy_speaker_distance(char_slug)
+            max_dist = _max_fuzzy_character_distance(char_slug)
             if max_dist > 0:
                 for known_slug, known_voice in self._character_voices.items():
-                    if _edit_distance_within(char_slug, known_slug, max_dist):
+                    if _edit_distance_within(char_slug, known_slug, max_dist) or (
+                        len(known_slug) >= 5 and len(char_slug) <= len(known_slug) + 2 and known_slug in char_slug
+                    ):
                         return VoiceAssignment(voice=known_voice)
         if exact_voice is not None:
-            if self._mapping.get(speaker) != exact_voice:
+            # Reuse any already-saved canonical entry (e.g. "Paimon") so OCR punctuation noise
+            # like "&Paimon", "Paimon-", or "Paimon!" never creates duplicate entries in voice-map.json.
+            already_mapped = any(
+                canonical_speaker_key(existing) == char_slug and voice == exact_voice
+                for existing, voice in self._mapping.items()
+            )
+            if not already_mapped:
+                clean_name = speaker.strip(_SPEAKER_NOISE_EDGE_CHARS) or speaker
                 with _MAP_LOCK:
                     merged = load_voice_map(backend=self._backend) or {}
                     merged.update(self._mapping)
-                    merged[speaker] = exact_voice
+                    merged[clean_name] = exact_voice
                     self._mapping = merged
                     save_voice_map(merged, backend=self._backend)
-                logger.info("Matched exact character voice %s for speaker %s", exact_voice, speaker)
+                logger.info("Matched exact character voice %s for speaker %s", exact_voice, clean_name)
                 return VoiceAssignment(voice=exact_voice, assigned_new=True)
             return VoiceAssignment(voice=exact_voice)
 

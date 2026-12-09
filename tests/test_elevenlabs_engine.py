@@ -52,9 +52,15 @@ def test_initialize_requires_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_initialize_discovers_cloned_paimon_and_ignores_non_eleven_model_path(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("ELEVENLABS_MODEL", raising=False)
+    monkeypatch.setattr(
+        ElevenLabsTTSEngine,
+        "_custom_voices_cache_path",
+        staticmethod(lambda: tmp_path / "elevenlabs-voices-cache.json"),
+    )
     fake_resp = MagicMock()
     fake_resp.read.return_value = json.dumps(
         {
@@ -82,7 +88,15 @@ def test_initialize_discovers_cloned_paimon_and_ignores_non_eleven_model_path(
     )
 
 
-def test_initialize_gracefully_handles_restricted_voices_read_key() -> None:
+def test_initialize_gracefully_handles_restricted_voices_read_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        ElevenLabsTTSEngine,
+        "_custom_voices_cache_path",
+        staticmethod(lambda: tmp_path / "elevenlabs-voices-cache.json"),
+    )
     with patch("urllib.request.urlopen", side_effect=urllib.error.URLError("401")):
         engine = ElevenLabsTTSEngine(api_key="test-key")
         engine.initialize(TTSConfig(voice="el_sarah", model_path="eleven_v4"))
@@ -240,3 +254,49 @@ def test_vision_json_unwraps_list_and_blocks_offscreen_beast_hallucination() -> 
     assert prof is not None
     assert prof.archetype is None
     assert prof.confidence <= 0.45
+
+
+def test_paimon_ocr_variants_fuzzy_match_without_creating_duplicate_entries() -> None:
+    from genshin_voice_over.recognition.dialogue_gate import _looks_like_speaker_name
+
+    # Yellow dialogue fragments must not hijack SPEAKER_NAME
+    assert _looks_like_speaker_name("killed from the front.") is False
+    assert _looks_like_speaker_name("the light of a Luminous Lamp Crystal...") is False
+    assert _looks_like_speaker_name("Paimon") is True
+    assert _looks_like_speaker_name("Paimon!") is True
+    assert _looks_like_speaker_name("Royal Guard Member") is True
+
+    available = [*ELEVENLABS_PREMADE_VOICES.keys(), "char/paimon"]
+    save_mock = MagicMock()
+    with (
+        patch("genshin_voice_over.app.voice_router.load_voice_map", return_value={"Paimon": "char/paimon"}),
+        patch("genshin_voice_over.app.voice_router.save_voice_map", save_mock),
+        patch("genshin_voice_over.app.voice_router.load_gender_overrides", return_value={}),
+    ):
+        router = SpeakerVoiceRouter(
+            default_voice="el_sarah",
+            available_voices=available,
+            backend="elevenlabs",
+            vision_casting=False,
+        )
+        for noisy in ("&Paimon", "Paimon-", "Paimon!", "Raimon", "Pairnon", "Ralmon", "Paim0n", "01Paimon"):
+            res = router.resolve(noisy)
+            assert res.voice == "char/paimon", f"Failed to match '{noisy}' -> char/paimon (got {res.voice})"
+
+    # None of the noisy OCR variants should ever write duplicate keys to voice-map.json!
+    assert not save_mock.called
+
+
+def test_elevenlabs_falls_back_to_cached_custom_voices_on_transient_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache_file = tmp_path / "elevenlabs-voices-cache.json"
+    cache_file.write_text(json.dumps({"char/paimon": "cached_paimon_id"}), encoding="utf-8")
+    monkeypatch.setattr(ElevenLabsTTSEngine, "_custom_voices_cache_path", staticmethod(lambda: cache_file))
+
+    with patch("urllib.request.urlopen", side_effect=urllib.error.URLError("timeout")):
+        engine = ElevenLabsTTSEngine(api_key="test-key")
+        engine.initialize(TTSConfig(voice="el_sarah"))
+
+    assert "char/paimon" in engine.available_voices
+    assert engine._resolve_voice_id("char/paimon") == ("char/paimon", "cached_paimon_id")
