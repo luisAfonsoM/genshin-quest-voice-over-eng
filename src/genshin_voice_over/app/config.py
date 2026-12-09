@@ -251,6 +251,7 @@ class AppConfig:
     text_direction: bool = False
     speaker_voice: bool = True
     vision_casting: bool = True
+    skip_notes: bool = True
     debounce_ms: int = DEFAULT_DEBOUNCE_MS
 
     def to_dict(self) -> dict[str, Any]:
@@ -286,6 +287,7 @@ class AppConfig:
             "text_direction": self.text_direction,
             "speaker_voice": self.speaker_voice,
             "vision_casting": self.vision_casting,
+            "skip_notes": self.skip_notes,
             "debounce_ms": self.debounce_ms,
         }
 
@@ -321,6 +323,7 @@ class AppConfig:
             text_direction=_read_bool(data, "text_direction", defaults.text_direction),
             speaker_voice=_read_bool(data, "speaker_voice", defaults.speaker_voice),
             vision_casting=_read_bool(data, "vision_casting", defaults.vision_casting),
+            skip_notes=_read_bool(data, "skip_notes", defaults.skip_notes),
             debounce_ms=_read_int(data, "debounce_ms", defaults.debounce_ms),
         )
 
@@ -582,6 +585,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable Gemini Vision casting and rely on offline heuristics only",
     )
     parser.add_argument(
+        "--skip-notes",
+        default=None,
+        action="store_true",
+        dest="skip_notes",
+        help="Skip Genshin readable note/paper overlays detected via the top-left document icon (default: enabled)",
+    )
+    parser.add_argument(
+        "--no-skip-notes",
+        default=None,
+        action="store_false",
+        dest="skip_notes",
+        help="Allow OCR on readable note/paper overlays",
+    )
+    parser.add_argument(
         "--debounce-ms",
         type=int,
         default=None,
@@ -647,6 +664,7 @@ def _apply_cli_overrides(base: AppConfig, args: argparse.Namespace) -> AppConfig
         text_direction=base.text_direction if args.text_direction is None else args.text_direction,
         speaker_voice=base.speaker_voice if args.speaker_voice is None else args.speaker_voice,
         vision_casting=base.vision_casting if args.vision_casting is None else args.vision_casting,
+        skip_notes=base.skip_notes if args.skip_notes is None else args.skip_notes,
         debounce_ms=base.debounce_ms if args.debounce_ms is None else args.debounce_ms,
     )
 

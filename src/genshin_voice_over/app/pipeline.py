@@ -23,6 +23,7 @@ from genshin_voice_over.app.textproc import (
     split_merged_speaker_prefix,
 )
 from genshin_voice_over.app.voice_router import SpeakerVoiceRouter
+from genshin_voice_over.recognition.note_detector import is_readable_note_screen
 from genshin_voice_over.recognition.preprocess import crop_dialogue_band
 
 if TYPE_CHECKING:
@@ -680,6 +681,14 @@ class VoiceOverApp:
         result = self._capture.capture()
         capture_elapsed = (time.perf_counter() - step_start) * 1000
         logger.debug("Step [capture] took %.1f ms", capture_elapsed)
+
+        # Skip full-screen readable note/lore paper overlays before running OCR
+        if self._config.skip_notes and self._config.region is None and is_readable_note_screen(result.image):
+            self._empty_dialogue_streak += 1
+            if self._empty_dialogue_streak == self._empty_frames_before_reset:
+                self._tracker.reset()
+            logger.debug("Readable note/paper overlay detected via top-left icon; skipping OCR.")
+            return
 
         # 帧门控：仅对决定字幕内容的底部对白带做变化检测（--full-frame 时退化为
         # 整帧旧行为）。游戏上半屏动画不再触发重识别，字幕静止期间 OCR 调用趋近于零；

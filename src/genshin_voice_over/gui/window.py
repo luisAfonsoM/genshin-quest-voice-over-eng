@@ -673,8 +673,13 @@ class MainWindow:
         direction = ctk.CTkSwitch(
             switches, text="Text Direction", variable=self._text_direction_var, font=self._font_main
         )
-        direction.pack(side="left")
+        direction.pack(side="left", padx=(0, 14))
         self._config_widgets.append(direction)
+
+        self._skip_notes_var = ctk.BooleanVar(value=True)
+        skip_notes = ctk.CTkSwitch(switches, text="Skip Notes", variable=self._skip_notes_var, font=self._font_main)
+        skip_notes.pack(side="left")
+        self._config_widgets.append(skip_notes)
 
     def _make_numeric_entry(self, parent: Any, var: ctk.StringVar, width: int) -> ctk.CTkEntry:
         """创建数字输入框（替代 Spinbox），带按键级整数校验。
@@ -869,6 +874,7 @@ class MainWindow:
             text_direction=self._text_direction_var.get(),
             speaker_voice=self._speaker_voice_var.get(),
             vision_casting=self._vision_casting_var.get(),
+            skip_notes=self._skip_notes_var.get(),
             debounce_ms=debounce_ms,
         )
 
@@ -937,6 +943,7 @@ class MainWindow:
         self._text_direction_var.set(config.text_direction)
         self._speaker_voice_var.set(config.speaker_voice)
         self._vision_casting_var.set(config.vision_casting)
+        self._skip_notes_var.set(config.skip_notes)
         self._debounce_var.set(str(config.debounce_ms))
         self._apply_region(config.region)
         # 紧跟区域回填：_sync_monitor_picker 只切换下拉框，不会清空已填坐标
