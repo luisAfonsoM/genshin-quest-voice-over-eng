@@ -6,6 +6,31 @@ This fork diverges from upstream [`MorningK/genshin-quest-voice-over`](https://g
 
 ---
 
+## [0.5.3] - 2026-12-09
+
+### Added
+- **Fantasy & Creature Voice Casting** (`src/genshin_voice_over/app/character_caster.py`, `app/voice_router.py`, `tts/backends/elevenlabs_engine.py`):
+  - Added 5 non-human archetypes (`dwarf`, `beast`, `sprite`, `automaton`, `ominous`) across Gemini Vision, offline heuristics, local Qwen voice packs, and ElevenLabs (`fantasy/*` custom voice auto-discovery), while keeping fantasy voices isolated from generic human NPCs.
+- **Native 1-Click Windows Launcher** (`scripts/build_launcher.ps1`, `launch_gui.bat`, `INSTRUCTIONS.md`):
+  - Builds a lightweight icon-embedded `GenshinQuestVoiceOver.exe` launching `.venv\Scripts\pythonw.exe gui.py` directly (zero console flash, never triggers `uv sync`, preserves `onnxruntime-gpu`).
+
+### Performance
+- **~3–4× CPU Usage Reduction** (`src/genshin_voice_over/app/pipeline.py`, `capture/debug.py`, `gui/window.py`):
+  - Replaced exact RGB frame equality with a `0.28 ms` bright-white subtitle + gold-speaker mask check so animated 3D backgrounds behind static dialogue skip redundant OCR.
+  - Added adaptive idle polling (`2.5 FPS` when no dialogue is on screen, instant snap-back to full FPS on dialogue onset).
+  - Downscaled 4K debug PNG dumps to `<= 1280px` with fast PNG compression and `10 s` throttling; kept the live GUI log panel at `INFO+` even when **Debug Log** is enabled.
+- **GPU-Accelerated RapidOCR Support** (`src/genshin_voice_over/recognition/backends/rapidocr_engine.py`):
+  - Automatically preloads pip-installed CUDA/cuDNN DLLs (`onnxruntime.preload_dlls`) when `GPU Acceleration` is enabled and caps ORT CPU helper threads (~3× faster dialogue OCR, dropping CPU usage to ~6–8%).
+
+### Fixed
+- **ElevenLabs / Fast-Stream EOF Hang** (`src/genshin_voice_over/app/player.py`): Replaced `pcm_queue.put_nowait(None)` with blocking `_put_pcm(None)` so fast streams filling `pcm_queue` never drop the EOF sentinel and stall inserting `200 ms` silence underruns.
+- **Gemini Vision Visual Grounding** (`src/genshin_voice_over/app/character_caster.py`): Upgraded Vision frames to `1280px` (JPEG 85), added mandatory `visual_notes` + `speaker_visible` reasoning fields, explicit Traveler/Paimon ignore rules, and off-camera creature hallucination guards.
+- **Paimon Routing & Speaker-Gate Hardening** (`src/genshin_voice_over/app/voice_router.py`, `recognition/dialogue_gate.py`, `app/textproc.py`, `tts/backends/elevenlabs_engine.py`):
+  - Widened `char/*` fuzzy matching (up to 2 edits + edge noise) and stopped persisting duplicate noisy keys (`&Paimon`, `Paimon-`, `Paimon!`) or `"???"` placeholders into `voice-map.json`.
+  - Blocked lowercase/sentence-like gold dialogue fragments from hijacking `SPEAKER_NAME`, recovered merged `"Paimon <Sentence>"` prefixes, suppressed short lowercase UI prompts (`"obtain rewards"`), stripped leading delta punctuation, and added retry + local disk cache for ElevenLabs `/v1/voices` discovery.
+
+---
+
 ## [0.5.2] - 2026-12-06
 
 ### Added
