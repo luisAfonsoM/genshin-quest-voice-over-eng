@@ -292,16 +292,18 @@ def _looks_like_speaker_name(text: str) -> bool:
 
     Prevents yellow-highlighted lore keywords or warm-lit subtitle lines (e.g.
     ``"killed from the front."`` or ``"the light of a Luminous Lamp Crystal..."``)
-    from hijacking ``SPEAKER_NAME`` and overriding Paimon or another speaker.
+    from hijacking ``SPEAKER_NAME`` while still allowing 1-2 word OCR glitches with a
+    leading lowercase artifact (e.g. ``"lPaimon"``, ``"iPaimon"``, ``"paimon"``).
     """
     stripped = text.strip()
     if not stripped:
         return False
-    # Real English speaker names never start with a lowercase letter
-    if stripped[0].isascii() and stripped[0].islower():
-        return False
     words = stripped.split()
     if len(words) > 5 or len(stripped) > 40:
+        return False
+    # Multi-word lowercase phrases (e.g. "killed from the front.") are dialogue fragments, not names;
+    # keep 1-2 word tokens so OCR leading-letter glitches like "lPaimon" / "paimon" still reach fuzzy matching.
+    if len(words) >= 3 and stripped[0].isascii() and stripped[0].islower():
         return False
     # Sentence-ending period/ellipsis/comma on a multi-word phrase indicates dialogue, not a name
     return not (len(words) >= 3 and stripped[-1] in ".…,;")

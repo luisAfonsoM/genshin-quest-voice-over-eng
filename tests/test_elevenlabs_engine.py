@@ -259,11 +259,13 @@ def test_vision_json_unwraps_list_and_blocks_offscreen_beast_hallucination() -> 
 def test_paimon_ocr_variants_fuzzy_match_without_creating_duplicate_entries() -> None:
     from genshin_voice_over.recognition.dialogue_gate import _looks_like_speaker_name
 
-    # Yellow dialogue fragments must not hijack SPEAKER_NAME
+    # Yellow dialogue fragments must not hijack SPEAKER_NAME, while 1-word OCR lowercase glitches stay allowed
     assert _looks_like_speaker_name("killed from the front.") is False
     assert _looks_like_speaker_name("the light of a Luminous Lamp Crystal...") is False
     assert _looks_like_speaker_name("Paimon") is True
     assert _looks_like_speaker_name("Paimon!") is True
+    assert _looks_like_speaker_name("lPaimon") is True
+    assert _looks_like_speaker_name("paimon") is True
     assert _looks_like_speaker_name("Royal Guard Member") is True
 
     available = [*ELEVENLABS_PREMADE_VOICES.keys(), "char/paimon"]
